@@ -38,26 +38,18 @@ class RestClient:
             if exc.code == 404:
                 raise ValueError("RPC not installed; apply supabase/bootstrap.sql first") from None
             raise ValueError(f"Supabase RPC failed with HTTP {exc.code}") from None
-        except URLError:
-            raise ValueError("Could not connect to the dedicated Supabase REST endpoint") from None
+        except (URLError, TimeoutError):
+            raise ValueError("Could not reach the dedicated Supabase REST endpoint") from None
 
 
 def rpc(client, function: str, arguments: dict):
     if not isinstance(client, psycopg.Connection):
         return client.rpc(function, arguments)
-    casts = {
-        "p_commander_ids": "uuid[]",
-        "p_date_from": "date",
-        "p_date_to": "date",
-        "p_card_id": "uuid",
-        "p_oracle_id": "uuid",
-    }
     parameters = []
     values = []
     for key, value in arguments.items():
-        cast = sql.SQL("::" + casts[key]) if key in casts else sql.SQL("")
-        parameters.append(sql.SQL("{} => %s{}").format(sql.Identifier(key), cast))
-        values.append(Jsonb(value) if key in {"p_cards", "p_deck", "p_decks"} else value)
+        parameters.append(sql.SQL("{} => %s").format(sql.Identifier(key)))
+        values.append(Jsonb(value) if isinstance(value, dict | list) else value)
     statement = sql.SQL("select public.{}({})").format(
         sql.Identifier(function), sql.SQL(",").join(parameters)
     )

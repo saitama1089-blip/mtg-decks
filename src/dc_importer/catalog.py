@@ -1,64 +1,73 @@
-"""Resolve only the cards a deck needs, caching Scryfall identities for 24 hours."""
-
-import time
+"""After decks are saved: find card names missing from `cards`, look them up, and store them."""
 
 from .client import rpc
-from .models import catalog_card, name_key, validate_deck
+from .logs import log
+from .models import letters_key, scryfall_card
 
 
-class CardResolver:
-    def __init__(self, http, client, cache: dict):
-        self.http = http
-        self.client = client
-        self.cache = cache
-        self.cache.setdefault("cards", {})
-        self.cache.setdefault("names", {})
-        self.uploaded = set()
+def sync_cards(http, client) -> dict:
+    """Store every card that decks or bans use but `cards` lacks. Returns what happened.
 
-    def remember(self, card: dict):
-        normalized = catalog_card(card)
-        identity = normalized["oracle_id"]
-        self.cache["cards"][identity] = {"card": normalized, "fetched_at": time.time()}
-        for alias in [normalized["name"], *normalized["face_names"]]:
-            self.cache["names"][name_key(alias)] = identity
+    Names are front faces, so "Demonic Tutor" is looked up as itself and can never be stored as
+    the back of "Emeritus of Woe // Demonic Tutor": Scryfall's answer must have that front name.
 
-    def cached_identity(self, name: str) -> str | None:
-        identity = self.cache["names"].get(name_key(name))
-        cached = self.cache["cards"].get(identity)
-        if cached and time.time() - cached["fetched_at"] < 86400:
-            return identity
-        return None
-
-    def resolve(self, payload: dict) -> tuple[dict, int]:
-        names = list(dict.fromkeys(card["name"] for card in payload["cards"]))
-        missing = [name for name in names if not self.cached_identity(name)]
-        for offset in range(0, len(missing), 75):
-            response = self.http.collection(missing[offset : offset + 75])
-            if not isinstance(response.get("data"), list):
-                raise ValueError("Scryfall returned an invalid collection response")
-            for card in response["data"]:
-                self.remember(card)
-        resolved = {}
-        card_rows = {}
-        for name in names:
-            identity = self.cached_identity(name)
-            if identity:
-                card_rows[identity] = self.cache["cards"][identity]["card"]
+    A name the exact lookup misses gets one fuzzy retry. It is kept only when Scryfall's card has
+    the same letters and digits (so "With Great Power..." matches "With Great Power . . ." but a
+    different card never does), and it is stored under the deck's spelling so the deck matches.
+    """
+    missing = rpc(client, "missing_cards", {})
+    if not isinstance(missing, list):
+        raise ValueError("Supabase returned an invalid missing_cards response")
+    result = {
+        "cards_missing": len(missing),
+        "cards_added": 0,
+        "cards_fuzzy": [],
+        "cards_not_found": [],
+    }
+    if not missing:
+        log.info("Cards: every card used by decks and bans is already stored")
+        return result
+    log.info("Cards: %d names used by decks or bans are not in the cards table yet", len(missing))
+    wanted = set(missing)
+    found = {}
+    for offset in range(0, len(missing), 75):
+        chunk = missing[offset : offset + 75]
+        log.info("  Scryfall: looking up names %d-%d", offset + 1, offset + len(chunk))
+        response = http.collection(chunk)
+        if not isinstance(response.get("data"), list):
+            raise ValueError("Scryfall returned an invalid collection response")
+        for card in response["data"]:
+            row = scryfall_card(card)
+            if row["name"] in wanted:
+                found[row["name"]] = row
             else:
-                # Allow an alias deliberately reviewed in the existing Supabase card row.
-                match = rpc(self.client, "resolve_card_name", {"p_name": name})
-                if match.get("status") != "resolved":
-                    raise ValueError(f"Unresolved/ambiguous card name: {name}")
-                identity = match["candidates"][0]["oracle_id"]
-            resolved[name_key(name)] = identity
-        needed = [card for identity, card in card_rows.items() if identity not in self.uploaded]
-        if needed:
-            rpc(self.client, "upsert_cards", {"p_cards": needed})
-            self.uploaded.update(card["oracle_id"] for card in needed)
-        result = {
-            **payload,
-            "cards": [
-                {**card, "oracle_id": resolved[name_key(card["name"])]} for card in payload["cards"]
-            ],
-        }
-        return validate_deck(result), len(needed)
+                log.debug("    Scryfall answered with %r, not an exact name", card["name"])
+    for name in sorted(wanted - set(found)):
+        card = http.named(name)
+        if not card:
+            continue
+        row = scryfall_card(card)
+        if letters_key(row["name"]) != letters_key(name):
+            log.warning(
+                "  Scryfall's closest match for %r is %r, a different card; not stored",
+                name,
+                card["name"],
+            )
+            continue
+        found[name] = {**row, "name": name}
+        result["cards_fuzzy"].append({"name": name, "scryfall_name": card["name"]})
+        log.info("  Scryfall fuzzy match: %r is %r", name, card["name"])
+    rows = list(found.values())
+    for offset in range(0, len(rows), 2000):
+        rpc(client, "upsert_cards", {"p_cards": rows[offset : offset + 2000]})
+    result["cards_added"] = len(rows)
+    result["cards_not_found"] = sorted(wanted - set(found))
+    log.info("Cards: stored %d new cards", len(rows))
+    if result["cards_not_found"]:
+        log.warning(
+            "Cards: Scryfall does not know %d names (their decks are saved; the names stay "
+            "listed by missing_cards): %s",
+            len(result["cards_not_found"]),
+            ", ".join(result["cards_not_found"][:20]),
+        )
+    return result

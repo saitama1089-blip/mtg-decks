@@ -23,7 +23,7 @@ def database():
         pytest.skip("TEST_DATABASE_URL is not set; SQL integration tests require a disposable DB")
     conn = psycopg.connect(dsn, autocommit=True)
     # Do not reset or drop anything. The integration target must be empty.
-    if conn.execute("select to_regclass('public.mtg_decks')").fetchone()[0]:
+    if conn.execute("select to_regclass('public.decks')").fetchone()[0]:
         pytest.fail("TEST_DATABASE_URL must point to an empty disposable database")
     # Simulate Supabase's API roles and permissive defaults before applying our restrictions.
     conn.execute("create role anon nologin")

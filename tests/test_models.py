@@ -1,80 +1,101 @@
-import gzip
-import json
 from copy import deepcopy
 
 import pytest
 
-from dc_importer.models import catalog_card, name_key, validate_deck
-from dc_importer.repository import records
+from dc_importer.models import card_name, check_deck, deck_row, name_key, scryfall_card
+
+URL = "https://mtgtop8.com/event?e=1&d=2&f=EDH"
 
 
-def test_normalization_and_face_names():
+@pytest.fixture
+def parsed():
+    return {
+        "source_deck_id": 2,
+        "player_name": "Test Player",
+        "placement_text": "3-4",
+        "event": {
+            "source_event_id": 1,
+            "title": "Weekly",
+            "event_date": "2026-10-09",
+            "player_count": 12,
+            "platform": "paper",
+            "event_kind": "tournament",
+        },
+        "cards": [
+            {"zone": "commander", "quantity": 1, "name": "Bruse Tarl"},
+            {"zone": "commander", "quantity": 1, "name": "Thrasios"},
+            {"zone": "main", "quantity": 90, "name": "Island"},
+            {"zone": "main", "quantity": 7, "name": "Fire / Ice"},
+            {"zone": "main", "quantity": 1, "name": "Island"},
+            {"zone": "companion", "quantity": 1, "name": "Jegantha"},
+        ],
+    }
+
+
+def test_name_key_and_front_face_names():
     assert name_key("  Glarb’s   CARD ") == "glarb's card"
-    card = catalog_card(
-        {
-            "oracle_id": "00000000-0000-4000-8000-000000000001",
-            "name": "Front // Back",
-            "type_line": "Creature // Land",
-            "card_faces": [
-                {"name": "Front", "type_line": "Creature"},
-                {"name": "Back", "type_line": "Land"},
-            ],
-        }
-    )
-    assert card["face_names"] == ["Front", "Back"]
-    assert not card["is_land"]  # An MDFC with a creature front is not counted as a land.
+    assert card_name("Fire / Ice") == "Fire" and card_name("Fire // Ice") == "Fire"
+    assert card_name("Demonic Tutor") == "Demonic Tutor"
 
 
-@pytest.mark.parametrize("quantity", [0, -1, True, 1.5, "1"])
-def test_invalid_quantities(deck, quantity):
-    deck["cards"][0]["quantity"] = quantity
-    with pytest.raises(ValueError):
-        validate_deck(deck)
+def test_deck_row_maps_columns_and_merges_the_main_list(parsed):
+    row = deck_row(parsed, URL)
+    assert row["main_commander"] == "Bruse Tarl" and row["secondary_commander"] == "Thrasios"
+    assert row["companion"] == "Jegantha"
+    assert row["cards"] == [{"name": "Fire", "qty": 7}, {"name": "Island", "qty": 91}]
+    assert row["pilot"] == "Test Player" and row["placement"] == "3-4"
+    assert row["event_name"] == "Weekly" and row["event_date"] == "2026-10-09"
+    assert row["format"] == "duel_commander" and row["source_url"] == URL
 
 
-def test_scope_and_count(deck):
-    deck["format_id"] = "commander"
-    with pytest.raises(ValueError, match="Only mtgtop8"):
-        validate_deck(deck)
-    deck["format_id"] = "duel_commander"
-    deck["cards"][1]["quantity"] = 97
-    with pytest.raises(ValueError, match="100"):
-        validate_deck(deck)
+def test_mtgo_league_lists_are_always_first(parsed):
+    parsed["event"].update(platform="mtgo", event_kind="league")
+    parsed["placement_text"] = "17"
+    assert deck_row(parsed, URL)["placement"] == "1"
 
 
-def test_duplicate_lines_are_combined_and_original_retained(deck):
-    extra = deepcopy(deck["cards"][1])
-    extra["quantity"] = 1
-    deck["cards"][1]["quantity"] -= 1
-    deck["cards"].append(extra)
-    result = validate_deck(deck)
-    assert len(result["cards"]) == 3
-    assert len(result["source_cards"]) == 4
+@pytest.mark.parametrize(
+    "change,message",
+    [
+        (lambda cards: cards[2].update(quantity=89), "got 99"),
+        (lambda cards: cards[1].update(name="Bruse Tarl"), "different"),
+        (lambda cards: cards[2].update(name="Thrasios", quantity=1), "main list"),
+        (lambda cards: cards.append({"zone": "companion", "quantity": 1, "name": "X"}), "at most"),
+        (lambda cards: cards[0].update(quantity=2), "one copy"),
+        (lambda cards: cards[3].update(quantity=1.5), "whole"),
+        (lambda cards: cards[3].update(zone="graveyard"), "section"),
+    ],
+)
+def test_deck_rules_match_the_database(parsed, change, message):
+    broken = deepcopy(parsed)
+    change(broken["cards"])
+    with pytest.raises(ValueError, match=message):
+        check_deck(broken)
 
 
-def test_commander_not_in_main(deck):
-    deck["cards"][2]["oracle_id"] = deck["cards"][0]["oracle_id"]
-    with pytest.raises(ValueError, match="also appear"):
-        validate_deck(deck)
-
-
-def test_companion_does_not_change_100_card_count(deck):
-    deck["cards"].append(
-        {
-            "oracle_id": "00000000-0000-4000-8000-000000000005",
-            "zone": "companion",
-            "quantity": 1,
-        }
-    )
-    assert validate_deck(deck)
-
-
-def test_stream_json_array_and_compressed_jsonl(tmp_path):
-    data = [{"name": "Lórien Revealed"}, {"name": "Second card"}]
-    array = tmp_path / "cards.json"
-    array.write_text(json.dumps(data), encoding="utf-8")
-    assert list(records(array)) == data
-    compressed = tmp_path / "cards.jsonl.gz"
-    with gzip.open(compressed, "wt", encoding="utf-8") as stream:
-        stream.write("\n".join(json.dumps(item) for item in data))
-    assert list(records(compressed)) == data
+@pytest.mark.parametrize(
+    "card,expected",
+    [
+        (
+            {
+                "name": "Demonic Tutor",
+                "scryfall_uri": "https://scryfall.com/card/2x2/1/dt?utm_source=api",
+            },
+            {
+                "name": "Demonic Tutor",
+                "back_name": None,
+                "scryfall_url": "https://scryfall.com/card/2x2/1/dt",
+            },
+        ),
+        (
+            {
+                "name": "Emeritus of Woe // Demonic Tutor",
+                "card_faces": [{"name": "Emeritus of Woe"}, {"name": "Demonic Tutor"}],
+            },
+            {"name": "Emeritus of Woe", "back_name": "Demonic Tutor", "scryfall_url": None},
+        ),
+        ({"name": "Fire // Ice"}, {"name": "Fire", "back_name": "Ice", "scryfall_url": None}),
+    ],
+)
+def test_scryfall_card_keeps_front_back_and_page(card, expected):
+    assert scryfall_card(card) == expected

@@ -1,26 +1,20 @@
 {
-  "source":"mtgtop8",
-  "format_id":"duel_commander",
-  "source_deck_id":1001,
-  "deck_name":"Synthetic fixture: commander A",
-  "player_name":"Test Player",
-  "parser_version":"fixture-v1",
-  "placement_text":"3-4",
-  "rank_min":3,
-  "rank_max":4,
-  "result_kind":"tournament_finish",
-  "event":{
-    "source_event_id":9001,
-    "title":"Synthetic test event",
-    "event_date":"2026-11-18",
-    "player_count":32,
-    "platform":"paper",
-    "event_kind":"tournament",
-    "coverage":"top_finishes"
-  },
-  "cards":[
-    {"oracle_id":"00000000-0000-4000-8000-000000000001","zone":"commander","quantity":1},
-    {"oracle_id":"00000000-0000-4000-8000-000000000003","zone":"main","quantity":98},
-    {"oracle_id":"00000000-0000-4000-8000-000000000004","zone":"main","quantity":1}
-  ]
+  "source": "mtgtop8",
+  "source_deck_id": 1001,
+  "main_commander": "Test Commander A",
+  "secondary_commander": null,
+  "companion": null,
+  "pilot": "Test Player",
+  "cards": [
+    {"name": "Test Island", "qty": 98},
+    {"name": "Test Counterspell", "qty": 1}
+  ],
+  "format": "duel_commander",
+  "source_url": "https://mtgtop8.com/event?e=9001&d=1001&f=EDH",
+  "event_name": "Synthetic test event",
+  "event_date": "2026-11-18",
+  "player_count": 32,
+  "placement": "3-4",
+  "platform": "paper",
+  "event_kind": "tournament"
 }

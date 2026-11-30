@@ -63,6 +63,9 @@ def test_robots_delay_and_denial(clock):
     http.load_robots()
     http.gate(INDEX)
     assert clock.elapsed == 1008
+    following = PoliteHTTP(http.state)
+    following.gate("https://mtgtop8.com/robots.txt")
+    assert clock.elapsed == 1016  # A new monthly worker keeps the previous robots delay.
     with pytest.raises(SourceUnavailable, match="robots"):
         http.gate("https://mtgtop8.com/event?e=1&f=EDH")
 
@@ -99,8 +102,65 @@ def test_latin1_fallback_and_access_challenge(clock):
         "http://mtgtop8.com/event",
         "https://mtgtop8.com:1234/event",
         "https://mtgtop8.com/compare",
+        "https://api.scryfall.com/cards/autocomplete?q=Fire",
     ],
 )
 def test_unexpected_destinations_are_rejected(url, clock):
     with pytest.raises(SourceUnavailable):
         PoliteHTTP({}).gate(url)
+
+
+def test_html_cache_survives_restart_and_expires(tmp_path, clock):
+    first = PoliteHTTP({})
+    first.cache_dir = tmp_path
+    first.opener = Mock()
+    first.opener.open.return_value = response(b"<title>Saved source page</title>")
+    assert first.page(INDEX).text == "<title>Saved source page</title>"
+    second = PoliteHTTP({})
+    second.cache_dir = tmp_path
+    second.opener = Mock()
+    assert second.page(INDEX).text == "<title>Saved source page</title>"
+    assert second.cache_hits == 1 and second.requests == 0
+    second.opener.open.assert_not_called()
+    clock.sleep(86400)
+    third = PoliteHTTP({})
+    third.cache_dir = tmp_path
+    third.opener = Mock()
+    third.opener.open.return_value = response(b"<title>New source page</title>")
+    assert third.page(INDEX).text == "<title>New source page</title>"
+    assert third.requests == 1
+
+
+def test_listing_cache_expires_before_next_hour(tmp_path, clock):
+    http = PoliteHTTP({})
+    http.cache_dir = tmp_path
+    http.opener = Mock()
+    http.opener.open.side_effect = [response(b"old listing"), response(b"new listing")]
+    assert http.page(INDEX).text == "old listing"
+    clock.sleep(301)
+    assert http.page(INDEX).text == "new listing"
+
+
+def test_scryfall_search_follows_pages_and_treats_404_as_no_results(clock):
+    http = PoliteHTTP({})
+    http.opener = Mock()
+    first = b'{"data":[{"name":"A"}],"has_more":true,"next_page":"https://api.scryfall.com/cards/search?q=banned%3Aduel&page=2"}'
+    second = b'{"data":[{"name":"B"}],"has_more":false}'
+    http.opener.open.side_effect = [response(first), response(second)]
+    assert [card["name"] for card in http.search("banned:duel")] == ["A", "B"]
+    assert http.opener.open.call_args_list[0].args[0].full_url.endswith("q=banned%3Aduel")
+    missing = HTTPError("https://api.scryfall.com/cards/search", 404, "Not Found", Message(), None)
+    http.opener.open.side_effect = [missing]
+    assert http.search("banned:nothing") == []
+
+
+def test_scryfall_fuzzy_name_returns_the_card_or_none(clock):
+    http = PoliteHTTP({})
+    http.opener = Mock()
+    http.opener.open.return_value = response(b'{"name":"With Great Power . . ."}')
+    assert http.named("With Great Power...")["name"] == "With Great Power . . ."
+    request = http.opener.open.call_args.args[0]
+    assert request.full_url == "https://api.scryfall.com/cards/named?fuzzy=With+Great+Power..."
+    missing = HTTPError("https://api.scryfall.com/cards/named", 404, "Not Found", Message(), None)
+    http.opener.open.side_effect = [missing]
+    assert http.named("Not A Card") is None

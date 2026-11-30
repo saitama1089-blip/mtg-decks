@@ -1,9 +1,9 @@
-"""Validate the interchange format before opening a write transaction."""
+"""Shape parsed MTGTop8 decks and Scryfall cards into the `decks` and `cards` table rows."""
 
-import copy
+import re
 import unicodedata
-from collections import defaultdict
-from uuid import UUID
+from collections import Counter
+from urllib.parse import urlsplit, urlunsplit
 
 ZONES = {"main", "commander", "companion", "sideboard", "maybeboard"}
 
@@ -13,104 +13,83 @@ def name_key(value: str) -> str:
     return " ".join(value.lower().split())
 
 
-def positive_integer(value: object, field: str) -> int:
-    if type(value) is not int or value <= 0:
-        raise ValueError(f"{field} must be a positive integer")
-    return value
+def letters_key(value: str) -> str:
+    """Only letters and digits, lowercased, without accents: spelling and spacing ignored."""
+    value = unicodedata.normalize("NFKD", value).casefold()
+    return "".join(character for character in value if character.isalnum())
 
 
-def validate_deck(payload: dict) -> dict:
-    if not isinstance(payload, dict):
-        raise ValueError("Deck must be a JSON object")
-    result = copy.deepcopy(payload)
-    if result.get("format_id") != "duel_commander" or result.get("source") != "mtgtop8":
-        raise ValueError("Only mtgtop8 Duel Commander payloads are accepted")
-    positive_integer(result.get("source_deck_id"), "source_deck_id")
-    event = result.get("event")
-    if not isinstance(event, dict):
-        raise ValueError("event is required")
-    positive_integer(event.get("source_event_id"), "source_event_id")
-    for value, field in [
-        (event.get("title"), "event.title"),
-        (result.get("deck_name"), "deck_name"),
-        (result.get("parser_version"), "parser_version"),
-    ]:
-        if not isinstance(value, str) or not value.strip():
-            raise ValueError(f"{field} is required")
-    cards = result.get("cards")
-    if not isinstance(cards, list) or not 1 <= len(cards) <= 500:
-        raise ValueError("cards must contain 1 to 500 rows")
-    totals: dict[tuple[str, str], int] = defaultdict(int)
-    identities = {}
-    sections = {
-        "commander": "commander",
-        "deck": "main",
-        "main": "main",
-        "companion": "companion",
-        "sideboard": "sideboard",
-        "maybeboard": "maybeboard",
-    }
+def card_name(source_name: str) -> str:
+    """The `cards.name` a deck refers to: the front face. "Fire / Ice" is "Fire"."""
+    return re.split(r"\s*/+\s*", source_name.strip())[0]
+
+
+def check_deck(parsed: dict) -> dict:
+    """The same list rules the database enforces, so a dry run also catches broken lists."""
+    cards = parsed.get("cards")
+    if not isinstance(cards, list) or not cards:
+        raise ValueError("The deck has no cards")
     for card in cards:
-        if not isinstance(card, dict):
-            raise ValueError("Each card must be an object")
-        zone = card.get("zone") or sections.get(str(card.get("section", "")).lower())
-        if zone not in ZONES:
-            raise ValueError("Each card needs a known zone")
-        if card.get("oracle_id") is not None:
-            try:
-                identity = str(UUID(card["oracle_id"]))
-            except (ValueError, TypeError, AttributeError) as exc:
-                raise ValueError("Each card needs a valid oracle_id UUID") from exc
-            identities[identity] = {"oracle_id": identity}
-        elif isinstance(card.get("name"), str) and card["name"].strip():
-            identity = "name:" + name_key(card["name"])
-            identities[identity] = {"name": card["name"]}
-        else:
-            raise ValueError("Each card needs an Oracle UUID or a card name")
-        totals[(zone, identity)] += positive_integer(
-            card.get("quantity", card.get("qty")), "quantity"
-        )
-    commanders = {identity: qty for (zone, identity), qty in totals.items() if zone == "commander"}
-    if not 1 <= len(commanders) <= 2 or any(qty != 1 for qty in commanders.values()):
-        raise ValueError("Need one or two distinct commanders, one copy each")
-    if any(("main", identity) in totals for identity in commanders):
-        raise ValueError("Commander cannot also appear in the main list")
-    count = sum(qty for (zone, _), qty in totals.items() if zone in {"commander", "main"})
+        if card.get("zone") not in ZONES:
+            raise ValueError("Each card needs a known section")
+        if type(card.get("quantity")) is not int or card["quantity"] <= 0:
+            raise ValueError("Card quantities must be positive whole numbers")
+        if not isinstance(card.get("name"), str) or not card["name"].strip():
+            raise ValueError("Each card needs a name")
+    commanders = [c for c in cards if c["zone"] == "commander"]
+    keys = Counter(name_key(card_name(c["name"])) for c in commanders)
+    if not 1 <= len(commanders) <= 2 or any(c["quantity"] != 1 for c in commanders):
+        raise ValueError("Need one or two commanders, one copy each")
+    if len(keys) != len(commanders):
+        raise ValueError("The two commanders must be different cards")
+    if any(c["zone"] == "main" and name_key(card_name(c["name"])) in keys for c in cards):
+        raise ValueError("A commander cannot also be in the main list")
+    if sum(c["zone"] == "companion" for c in cards) > 1:
+        raise ValueError("A deck has at most one companion")
+    count = sum(c["quantity"] for c in cards if c["zone"] in {"main", "commander"})
     if count != 100:
-        raise ValueError(f"Expected 100 main plus commander cards; got {count}")
-    result.setdefault("source_cards", copy.deepcopy(cards))
-    result["cards"] = [
-        {"zone": zone, **identities[identity], "quantity": qty}
-        for (zone, identity), qty in sorted(totals.items())
-    ]
-    return result
+        raise ValueError(f"Expected 100 cards including commanders; got {count}")
+    return parsed
 
 
-def catalog_card(card: dict) -> dict:
-    """Accept a Scryfall Oracle object or the normalized catalog contract."""
-    if not isinstance(card, dict) or not card.get("name"):
-        raise ValueError("Card needs a name and Oracle UUID")
-    identity = str(UUID(card["oracle_id"]))
-    faces = card.get("card_faces", card.get("faces", []))
-    types = card.get("type_line", "")
-    front = faces[0] if faces else {}
-    images = card.get("image_uris", front.get("image_uris", {}))
+def deck_row(parsed: dict, source_url: str) -> dict:
+    """The `decks` row for a parsed deck, with every card named by its front face."""
+    check_deck(parsed)
+    cards = parsed["cards"]
+    commanders = [card_name(c["name"]) for c in cards if c["zone"] == "commander"]
+    companion = next((card_name(c["name"]) for c in cards if c["zone"] == "companion"), None)
+    main = Counter()
+    for card in cards:
+        if card["zone"] == "main":
+            main[card_name(card["name"])] += card["quantity"]
+    event = parsed["event"]
+    league = event["platform"] == "mtgo" and event["event_kind"] == "league"
     return {
-        "oracle_id": identity,
-        "name": card["name"],
-        "face_names": card.get("face_names", [face["name"] for face in faces]),
-        "layout": card.get("layout", "normal"),
-        "mana_cost": card.get("mana_cost", front.get("mana_cost", "")),
-        "mana_value": card.get("mana_value", card.get("cmc", 0)),
-        "type_line": types,
-        "oracle_text": card.get(
-            "oracle_text", "\n//\n".join(f.get("oracle_text", "") for f in faces)
-        ),
-        "color_identity": card.get("color_identity", []),
-        "legalities": card.get("legalities", {}),
-        "faces": faces,
-        "image_uri": card.get("image_uri", images.get("normal")),
-        "scryfall_uri": card.get("scryfall_uri"),
-        "is_land": card.get("is_land", "Land" in front.get("type_line", types)),
-        "is_basic_land": card.get("is_basic_land", "Basic Land" in types),
+        "source": "mtgtop8",
+        "source_deck_id": parsed["source_deck_id"],
+        "main_commander": commanders[0],
+        "secondary_commander": commanders[1] if len(commanders) > 1 else None,
+        "companion": companion,
+        "pilot": parsed.get("player_name"),
+        "cards": [{"name": name, "qty": qty} for name, qty in sorted(main.items())],
+        "format": "duel_commander",
+        "source_url": source_url,
+        "event_name": event["title"],
+        "event_date": event["event_date"],
+        "player_count": event.get("player_count"),
+        # MTGO league lists are all 5-0 finishes, so every one counts as first.
+        "placement": "1" if league else parsed.get("placement_text"),
+        "platform": event["platform"],
+        "event_kind": event["event_kind"],
     }
+
+
+def scryfall_card(card: dict) -> dict:
+    """The `cards` row for a Scryfall card: front name, back name, and Scryfall page."""
+    if not isinstance(card, dict) or not card.get("name"):
+        raise ValueError("Scryfall card has no name")
+    faces = [face["name"] for face in card.get("card_faces", [])] or card["name"].split(" // ")
+    url = card.get("scryfall_uri")
+    if url:
+        url = urlunsplit(urlsplit(url)._replace(query=""))  # drop ?utm_source=api
+    return {"name": faces[0], "back_name": " // ".join(faces[1:]) or None, "scryfall_url": url}

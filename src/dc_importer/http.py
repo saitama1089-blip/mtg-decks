@@ -1,14 +1,19 @@
 """Bounded HTTP requests with one host-wide spacing budget and robots checks."""
 
+import hashlib
 import json
+import os
 import time
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
+from pathlib import Path
 from urllib.error import HTTPError, URLError
-from urllib.parse import urlparse
+from urllib.parse import urlencode, urlparse
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 from urllib.robotparser import RobotFileParser
+
+from .logs import log
 
 USER_AGENT = "mtg-decks/0.2 (+https://github.com/saitama1089-blip/mtg-decks)"
 
@@ -50,7 +55,10 @@ class PoliteHTTP:
         self.requests = 0
         self.by_host: dict[str, int] = {}
         self.robots = None
-        self.mtg_interval = 5.0
+        self.mtg_interval = self.state.get("mtg_interval", 5.0)
+        self.cache_dir: Path | None = None
+        self.cache_ttl = 86400
+        self.cache_hits = 0
         self.opener = build_opener(_Redirects(self))
 
     def check_budget(self):
@@ -75,7 +83,11 @@ class PoliteHTTP:
             if self.robots and not self.robots.can_fetch(USER_AGENT, url):
                 raise SourceUnavailable("MTGTop8 robots directives prohibit this URL")
             interval = self.mtg_interval
-        elif host == "api.scryfall.com" and parsed.path == "/cards/collection":
+        elif host == "api.scryfall.com" and parsed.path in {
+            "/cards/collection",
+            "/cards/search",
+            "/cards/named",
+        }:
             interval = 0.5
         else:
             raise SourceUnavailable("Unexpected upstream host or route")
@@ -85,6 +97,7 @@ class PoliteHTTP:
         if delay > 0:
             if time.monotonic() + delay >= self.deadline:
                 raise BudgetReached("Runtime budget reached before the next permitted request")
+            log.debug("    waiting %.1fs before the next %s request", delay, host)
             time.sleep(delay)
         self.check_budget()
         self.state["last_request"][host] = time.time()
@@ -94,6 +107,7 @@ class PoliteHTTP:
     def request(self, url: str, payload: dict | None = None) -> tuple[bytes, str, str]:
         for attempt in range(2):
             self.gate(url)
+            log.debug("    %s %s", "POST" if payload is not None else "GET", url)
             request = Request(
                 url,
                 data=json.dumps(payload).encode() if payload is not None else None,
@@ -122,17 +136,19 @@ class PoliteHTTP:
                         except (ValueError, TypeError):
                             seconds = 60
                     self.state["cooldown"][host] = time.time() + max(60, seconds)
-                    raise SourceUnavailable(f"{host} returned 429; cooldown saved") from None
+                    raise SourceUnavailable(f"{host} returned 429 (rate limited)") from None
                 if exc.code in {401, 403}:
                     raise SourceUnavailable(f"{host} blocked access with HTTP {exc.code}") from None
                 if exc.code in {404, 410}:
                     raise SourceNotFound(f"Source returned HTTP {exc.code}") from None
                 if exc.code >= 500 and attempt == 0:
+                    log.warning("%s returned HTTP %d; retrying in 2 seconds", host, exc.code)
                     time.sleep(2)
                     continue
                 raise SourceUnavailable(f"{host} returned HTTP {exc.code}") from None
-            except (URLError, TimeoutError):
+            except (URLError, TimeoutError) as exc:
                 if attempt == 0:
+                    log.warning("Request to %s failed (%s); retrying in 2 seconds", url, exc)
                     time.sleep(2)
                     continue
                 raise SourceUnavailable("Upstream connection failed after one retry") from None
@@ -147,8 +163,22 @@ class PoliteHTTP:
         parser.parse(body.decode(charset).splitlines())
         self.robots = parser
         self.mtg_interval = max(5, parser.crawl_delay(USER_AGENT) or parser.crawl_delay("*") or 0)
+        self.state["mtg_interval"] = self.mtg_interval
 
     def page(self, url: str) -> Page:
+        cached_path = None
+        if self.cache_dir is not None:
+            cached_path = self.cache_dir / (hashlib.sha256(url.encode()).hexdigest() + ".json")
+            try:
+                cached = json.loads(cached_path.read_text(encoding="utf-8"))
+                # Listings must still notice newly published events on a quick rerun.
+                listing = "/format" in urlparse(url).path
+                ttl = min(self.cache_ttl, 300) if listing else self.cache_ttl
+                if time.time() - cached["fetched_at"] < ttl:
+                    self.cache_hits += 1
+                    return Page(cached["text"], cached["url"])
+            except (OSError, ValueError, KeyError, TypeError):
+                pass
         body, charset, final_url = self.request(url)
         try:
             text = body.decode(charset)
@@ -156,6 +186,14 @@ class PoliteHTTP:
             raise SourceUnavailable("Source text could not be decoded") from exc
         if any(marker in text.lower() for marker in ("verify you are human", "cf-chl-")):
             raise SourceUnavailable("Source returned an access challenge")
+        if cached_path is not None:
+            cached_path.parent.mkdir(parents=True, exist_ok=True)
+            temporary = cached_path.with_suffix(".tmp")
+            temporary.write_text(
+                json.dumps({"text": text, "url": final_url, "fetched_at": time.time()}),
+                encoding="utf-8",
+            )
+            os.replace(temporary, cached_path)
         return Page(text, final_url)
 
     def collection(self, names: list[str]) -> dict:
@@ -165,6 +203,29 @@ class PoliteHTTP:
                 "identifiers": [{"name": name} for name in names],
             },
         )
+        return json.loads(body.decode(charset))
+
+    def search(self, query: str) -> list[dict]:
+        """Every card matching a Scryfall search, following its pages (175 cards each)."""
+        url = "https://api.scryfall.com/cards/search?" + urlencode({"q": query})
+        cards = []
+        while url:
+            try:
+                body, charset, _ = self.request(url)
+            except SourceNotFound:
+                return cards  # Scryfall answers 404 when nothing matches.
+            page = json.loads(body.decode(charset))
+            cards.extend(page.get("data", []))
+            url = page.get("next_page") if page.get("has_more") else None
+        return cards
+
+    def named(self, name: str) -> dict | None:
+        """Scryfall's fuzzy match for one name, or None when it finds no single card."""
+        url = "https://api.scryfall.com/cards/named?" + urlencode({"fuzzy": name})
+        try:
+            body, charset, _ = self.request(url)
+        except SourceNotFound:
+            return None  # No match, or several equally good ones.
         return json.loads(body.decode(charset))
 
 

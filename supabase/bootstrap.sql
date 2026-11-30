@@ -1,409 +1,390 @@
 -- Dedicated Duel Commander project: two tables.
 BEGIN;
 
--- 202611190001_decks_and_cards.sql
--- Dedicated Duel Commander project. Exactly two application tables.
--- Re-runnable: inserts/updates go through the functions below.
--- Refuse the previous, undeployed schema or an unrelated vault; never drop user data.
-do $$ begin
-  if to_regclass('public.mtg_decks') is not null and
-     obj_description(to_regclass('public.mtg_decks')) is distinct from 'mtg-decks:duel-commander:two-tables-v1'
-  then raise exception 'Existing mtg_decks uses another schema; conversion needs review'; end if;
-  if to_regclass('public.cards') is not null and
-     obj_description(to_regclass('public.cards')) is distinct from 'mtg-decks:duel-commander:two-tables-v1'
-  then raise exception 'Existing cards uses another schema; conversion needs review'; end if;
+-- 202611200001_simple_decks_and_cards.sql
+-- Simple Duel Commander schema: `decks` (one row per published list), `cards` (one row per
+-- card), and `bans` (one row per ban period). Replaces the earlier mtg_decks/cards schema
+-- (backed up 2026-11-20). Safe to re-run.
+
+-- One-time removal of the earlier schema; later runs find nothing to drop.
+do $$
+begin
+  if exists (select from information_schema.columns
+             where table_schema='public' and table_name='cards' and column_name='oracle_id') then
+    drop table public.cards cascade;
+  end if;
+end $$;
+drop table if exists public.mtg_decks cascade;
+drop function if exists public.add_reviewed_alias(text,uuid,text),
+  public.commander_cohort(uuid[],text,date,date,text,text,integer,integer),
+  public.get_commander_card_usage(uuid[],text,date,date,text,text,integer,integer,boolean,boolean,
+    integer,integer),
+  public.get_commander_decks(uuid[],text,date,date,text,text,integer,integer,uuid,integer,integer),
+  public.list_card_names(), public.normalize_card_name(text), public.prepare_mtg_deck(),
+  public.resolve_card_name(text), public.set_deck_state(bigint,text,text),
+  public.upsert_mtg_deck(jsonb), public.upsert_mtg_decks(jsonb);
+-- The earlier upsert_cards returned an integer; drop it once so it can be recreated. Later
+-- runs leave the current function in place (a running import may be calling it).
+do $$
+begin
+  if exists (select from pg_proc where oid = to_regprocedure('public.upsert_cards(jsonb)')
+             and prorettype = 'integer'::regtype) then
+    drop function public.upsert_cards(jsonb);
+  end if;
 end $$;
 
-create or replace function public.normalize_card_name(p_name text) returns text
-language sql immutable strict parallel safe set search_path = '' as $$
-  select lower(regexp_replace(replace(replace(normalize(btrim(p_name),NFKC),
-    chr(8216),chr(39)),chr(8217),chr(39)), '[[:space:]]+', ' ', 'g'));
-$$;
+do $$
+begin
+  if to_regclass('public.cards') is not null and obj_description(to_regclass('public.cards'))
+     is distinct from 'mtg-decks:duel-commander:simple-v2' then
+    raise exception 'public.cards exists but is not this project''s table; review before migrating';
+  end if;
+  if to_regclass('public.decks') is not null and obj_description(to_regclass('public.decks'))
+     is distinct from 'mtg-decks:duel-commander:simple-v2' then
+    raise exception 'public.decks exists but is not this project''s table; review before migrating';
+  end if;
+  if to_regclass('public.bans') is not null and obj_description(to_regclass('public.bans'))
+     is distinct from 'mtg-decks:duel-commander:simple-v2' then
+    raise exception 'public.bans exists but is not this project''s table; review before migrating';
+  end if;
+end $$;
 
+-- `name` is the front face ("Emeritus of Woe"); `back_name` the other face ("Demonic Tutor").
 create table if not exists public.cards (
-  oracle_id uuid primary key,
-  name text not null check (btrim(name) <> ''),
-  face_names text[] not null default '{}',
-  aliases jsonb not null default '[]' check (jsonb_typeof(aliases) = 'array'),
-  layout text not null default 'normal',
-  mana_cost text not null default '',
-  mana_value numeric not null default 0 check (mana_value >= 0),
-  type_line text not null default '',
-  oracle_text text not null default '',
-  color_identity text[] not null default '{}' check (color_identity <@ array['W','U','B','R','G']),
-  legalities jsonb not null default '{}' check (jsonb_typeof(legalities) = 'object'),
-  faces jsonb not null default '[]' check (jsonb_typeof(faces) = 'array'),
-  image_uri text,
-  scryfall_uri text,
-  is_land boolean generated always as
-    (coalesce(faces->0->>'type_line',type_line) ~ '\mLand\M') stored,
-  is_basic_land boolean generated always as
-    (coalesce(faces->0->>'type_line',type_line) ~ '\mBasic\M' and
-     coalesce(faces->0->>'type_line',type_line) ~ '\mLand\M') stored,
+  name text primary key check (btrim(name) <> ''),
+  back_name text check (back_name is null or btrim(back_name) <> ''),
+  scryfall_url text,
   created_at timestamptz not null default now(),
   last_updated timestamptz not null default now()
 );
-comment on table public.cards is 'mtg-decks:duel-commander:two-tables-v1';
-create index if not exists cards_name_key_idx on public.cards (public.normalize_card_name(name));
+comment on table public.cards is 'mtg-decks:duel-commander:simple-v2';
 
-create table if not exists public.mtg_decks (
+-- `cards` is the main deck as [{"name", "qty"}], sorted by name; commanders and the companion
+-- have their own columns. Names are card front names. Decks are saved before their cards
+-- (see missing_cards), so these names are not foreign keys.
+create table if not exists public.decks (
   id uuid primary key default gen_random_uuid(),
-  deck_id text not null unique,
-  source_deck_id bigint not null unique check (source_deck_id > 0),
-  deck_name text not null check (btrim(deck_name) <> ''),
-  owner text,
-  commander text not null,
-  commander_oracle_ids uuid[] not null,
-  cards jsonb not null check (jsonb_typeof(cards) = 'array'),
-  total_cards integer not null check (total_cards = 100),
   source text not null default 'mtgtop8' check (source = 'mtgtop8'),
-  format_id text not null default 'duel_commander' check (format_id = 'duel_commander'),
-  source_url text not null,
-  event_id bigint not null check (event_id > 0),
+  source_deck_id bigint not null unique check (source_deck_id > 0),
+  main_commander text not null,
+  secondary_commander text,
+  companion text,
+  pilot text,
+  cards jsonb not null check (jsonb_typeof(cards) = 'array'),
+  format text not null default 'duel_commander' check (format = 'duel_commander'),
+  source_url text not null check (source_url like 'https://mtgtop8.com/%'),
   event_name text not null check (btrim(event_name) <> ''),
-  event_date date,
-  event_location text,
+  event_date date not null,
   player_count integer check (player_count > 0),
-  platform text not null default 'unknown' check (platform in ('paper','mtgo','other_online','unknown')),
+  placement text,
+  platform text not null default 'unknown'
+    check (platform in ('paper','mtgo','other_online','unknown')),
   event_kind text not null default 'unknown' check (event_kind in ('tournament','league','unknown')),
-  placement_text text,
-  rank_min integer check (rank_min > 0),
-  rank_max integer check (rank_max >= rank_min),
-  result_kind text not null default 'unknown' check (result_kind in ('tournament_finish','league_result','unknown')),
-  import_state text not null default 'ready' check (import_state in ('ready','quarantined','removed')),
-  state_reason text,
-  list_hash text not null check (list_hash ~ '^[0-9a-f]{64}$'),
-  parser_version text not null check (btrim(parser_version) <> ''),
-  raw_text text,
   created_at timestamptz not null default now(),
   last_updated timestamptz not null default now(),
-  last_seen_at timestamptz not null default now(),
-  check (rank_max is null or rank_min is not null),
-  check (result_kind = 'tournament_finish' or (rank_min is null and rank_max is null))
+  check (secondary_commander is distinct from main_commander)
 );
-comment on table public.mtg_decks is 'mtg-decks:duel-commander:two-tables-v1';
-create index if not exists mtg_decks_commander_idx on public.mtg_decks using gin (commander_oracle_ids);
-create index if not exists mtg_decks_cards_idx on public.mtg_decks using gin (cards jsonb_path_ops);
-create index if not exists mtg_decks_cohort_idx on public.mtg_decks (event_date,platform,event_kind);
+comment on table public.decks is 'mtg-decks:duel-commander:simple-v2';
+-- The first deployed version referenced cards(name); decks now come first.
+alter table public.decks drop constraint if exists decks_main_commander_fkey,
+  drop constraint if exists decks_secondary_commander_fkey,
+  drop constraint if exists decks_companion_fkey;
+create index if not exists decks_event_date on public.decks (event_date);
+create index if not exists decks_main_commander on public.decks (main_commander);
+drop function if exists public.list_cards();
 
-create or replace function public.resolve_card_name(p_name text) returns jsonb
+-- One row per ban period. A card banned, unbanned, and banned again has two rows; moving
+-- between ban types ends one period and starts another. `banned`: not allowed at all;
+-- `banned_as_commander`: allowed in the 99; `banned_as_companion`: allowed except as companion.
+-- A card is banned on date D when banned_on <= D and (unbanned_on is null or D < unbanned_on).
+-- Bans that began before tracking started (2024) use 2024-01-01 and say so in `notes`.
+create table if not exists public.bans (
+  id uuid primary key default gen_random_uuid(),
+  format text not null default 'duel_commander' check (format = 'duel_commander'),
+  card_name text not null check (btrim(card_name) <> ''),
+  ban_type text not null
+    check (ban_type in ('banned','banned_as_commander','banned_as_companion')),
+  banned_on date not null,
+  unbanned_on date check (unbanned_on > banned_on),
+  source_url text,
+  unban_source_url text,
+  notes text,
+  created_at timestamptz not null default now(),
+  last_updated timestamptz not null default now(),
+  unique (format, card_name, ban_type, banned_on)
+);
+comment on table public.bans is 'mtg-decks:duel-commander:simple-v2';
+create index if not exists bans_card_name on public.bans (card_name);
+
+-- Card names used by any deck or ban that are not in public.cards yet: the importer looks
+-- these up on Scryfall after saving decks (banned cards often never appear in a deck).
+create or replace function public.missing_cards() returns jsonb
 language sql stable set search_path = '' as $$
-  with matches as (
-    select c.oracle_id,c.name from public.cards c
-    where public.normalize_card_name(c.name)=public.normalize_card_name(p_name)
-       or exists (select 1 from unnest(c.face_names) f
-                  where public.normalize_card_name(f)=public.normalize_card_name(p_name))
-       or exists (select 1 from jsonb_array_elements(c.aliases) a
-                  where public.normalize_card_name(a->>'name')=public.normalize_card_name(p_name))
-  ) select jsonb_build_object('status',case count(*) when 0 then 'unresolved'
-      when 1 then 'resolved' else 'ambiguous' end,
-    'candidates',coalesce(jsonb_agg(to_jsonb(m) order by oracle_id),'[]'::jsonb)) from matches m;
+  select coalesce(jsonb_agg(name order by name), '[]'::jsonb)
+  from (
+    select x->>'name' as name from public.decks d, jsonb_array_elements(d.cards) x
+    union select main_commander from public.decks
+    union select secondary_commander from public.decks
+    union select companion from public.decks
+    union select card_name from public.bans
+  ) used
+  where name is not null and not exists (select 1 from public.cards c where c.name = used.name);
 $$;
 
-create or replace function public.prepare_mtg_deck() returns trigger
+-- Insert a ban period, update it when anything changed (typically a new unbanned_on), or leave
+-- it alone. Periods of the same card and ban type may not overlap. Each row is checked on its
+-- own: one bad row is reported as an error without stopping the others.
+create or replace function public.upsert_bans(p_bans jsonb) returns jsonb
 language plpgsql set search_path = '' as $$
-declare x jsonb; entries jsonb := '[]'; r jsonb; cid uuid; v_section text; q numeric;
-  normalized jsonb; ids uuid[]; commanders integer; count_cards integer; label text;
+declare
+  x jsonb; r jsonb; results jsonb := '[]';
+  v_name text; v_type text; v_from date; v_to date; v_old public.bans;
+  inserted integer := 0; updated integer := 0; unchanged integer := 0; failed integer := 0;
 begin
-  if tg_op='UPDATE' and new.source_deck_id<>old.source_deck_id then
-    raise exception 'A source deck ID cannot change';
+  if jsonb_typeof(p_bans) is distinct from 'array' or jsonb_array_length(p_bans) > 2000 then
+    raise exception 'Expected an array of at most 2000 ban periods';
   end if;
-  if jsonb_typeof(new.cards) is distinct from 'array'
-     or jsonb_array_length(new.cards) not between 1 and 500 then
-    raise exception 'Expected 1 to 500 card rows';
-  end if;
-  for x in select value from jsonb_array_elements(new.cards) loop
-    v_section := case lower(coalesce(x->>'section',x->>'zone'))
-      when 'commander' then 'Commander' when 'main' then 'Deck' when 'deck' then 'Deck'
-      when 'companion' then 'Companion' when 'sideboard' then 'Sideboard'
-      when 'maybeboard' then 'Maybeboard' end;
-    if v_section is null then raise exception 'Card section is missing or unknown'; end if;
-    r:=coalesce(x->'qty',x->'quantity');
-    if jsonb_typeof(r) is distinct from 'number' then
-      raise exception 'Card quantity must be a positive integer'; end if;
-    q:=r::text::numeric;
-    if q<=0 or q<>trunc(q) or q>1000 then raise exception 'Invalid card quantity'; end if;
-    if x->>'oracle_id' is not null then cid:=(x->>'oracle_id')::uuid;
-    else
-      r:=public.resolve_card_name(x->>'name');
-      if r->>'status'<>'resolved' then raise exception 'Unresolved or ambiguous card: %',x->>'name'; end if;
-      cid:=(r->'candidates'->0->>'oracle_id')::uuid;
-    end if;
-    if not exists (select 1 from public.cards where oracle_id=cid) then
-      raise exception 'Unknown Oracle ID; load cards first'; end if;
-    entries:=entries || jsonb_build_object('oracle_id',cid,'section',v_section,'qty',q::integer);
+  for x in select value from jsonb_array_elements(p_bans) loop
+    begin
+      v_name := nullif(btrim(x->>'card_name'),'');
+      v_type := x->>'ban_type';
+      v_from := (x->>'banned_on')::date;
+      v_to := nullif(x->>'unbanned_on','')::date;
+      if v_name is null or v_from is null then
+        raise exception 'card_name and banned_on are required';
+      end if;
+      perform pg_advisory_xact_lock(hashtextextended('bans:' || v_name, 0));
+      if exists (select 1 from public.bans b
+                 where b.card_name = v_name and b.ban_type = v_type and b.banned_on <> v_from
+                   and daterange(b.banned_on, b.unbanned_on) && daterange(v_from, v_to)) then
+        raise exception 'Overlaps another % period for %', v_type, v_name;
+      end if;
+      select * into v_old from public.bans
+        where format = 'duel_commander' and card_name = v_name and ban_type = v_type
+          and banned_on = v_from
+        for update;
+      if not found then
+        insert into public.bans (card_name, ban_type, banned_on, unbanned_on, source_url,
+          unban_source_url, notes)
+        values (v_name, v_type, v_from, v_to, nullif(x->>'source_url',''),
+          nullif(x->>'unban_source_url',''), nullif(x->>'notes',''));
+        r := jsonb_build_object('action','inserted');
+      elsif (v_old.unbanned_on, v_old.source_url, v_old.unban_source_url, v_old.notes)
+            is not distinct from (v_to, nullif(x->>'source_url',''),
+              nullif(x->>'unban_source_url',''), nullif(x->>'notes','')) then
+        r := jsonb_build_object('action','unchanged');
+      else
+        update public.bans set unbanned_on = v_to, source_url = nullif(x->>'source_url',''),
+          unban_source_url = nullif(x->>'unban_source_url',''), notes = nullif(x->>'notes',''),
+          last_updated = clock_timestamp()
+        where id = v_old.id;
+        r := jsonb_build_object('action','updated');
+      end if;
+    exception when others then
+      r := jsonb_build_object('action','error','error',sqlerrm);
+    end;
+    r := r || jsonb_build_object('card_name', x->>'card_name', 'ban_type', x->>'ban_type',
+      'banned_on', x->>'banned_on');
+    results := results || jsonb_build_array(r);
+    case r->>'action'
+      when 'inserted' then inserted := inserted + 1;
+      when 'updated' then updated := updated + 1;
+      when 'unchanged' then unchanged := unchanged + 1;
+      else failed := failed + 1;
+    end case;
   end loop;
-  select jsonb_agg(jsonb_build_object('oracle_id',a.oracle_id,'section',a.section,
-    'qty',a.qty,'name',c.name) order by a.section,a.oracle_id) into normalized
-  from (select oracle_id,section,sum(qty)::integer qty from jsonb_to_recordset(entries)
-    as t(oracle_id uuid,section text,qty integer) group by oracle_id,section) a
-    join public.cards c using (oracle_id);
-  select array_agg(oracle_id order by oracle_id),sum(qty) into ids,commanders
-    from jsonb_to_recordset(normalized) as t(oracle_id uuid,section text,qty integer)
-    where section='Commander';
-  if coalesce(cardinality(ids),0) not between 1 and 2 or commanders<>cardinality(ids)
-    or exists (select 1 from jsonb_to_recordset(normalized) as t(oracle_id uuid,section text)
-      where section='Deck' and oracle_id=any(ids)) then
-    raise exception 'Need one or two distinct commanders, one copy each, outside the main list';
-  end if;
-  select sum(qty) into count_cards from jsonb_to_recordset(normalized)
-    as t(section text,qty integer) where section in ('Commander','Deck');
-  if count_cards<>100 then raise exception 'Expected 100 main plus commander cards; got %',count_cards; end if;
-  select string_agg(name,' + ' order by oracle_id) into label from public.cards where oracle_id=any(ids);
-  new.cards:=normalized; new.commander_oracle_ids:=ids; new.commander:=label;
-  new.total_cards:=count_cards; new.deck_id:='mtgtop8:duel_commander:' || new.source_deck_id::text;
-  new.source_url:='https://mtgtop8.com/event?e=' || new.event_id || '&d=' || new.source_deck_id || '&f=EDH';
-  select encode(sha256(convert_to(string_agg(section || ':' || oracle_id || ':' || qty,
-    E'\n' order by section,oracle_id),'UTF8')),'hex') into new.list_hash
-    from jsonb_to_recordset(normalized) as t(oracle_id uuid,section text,qty integer);
-  new.last_seen_at:=clock_timestamp();
-  if tg_op='UPDATE' then
-    new.created_at:=old.created_at;
-    if (to_jsonb(new)-array['last_seen_at','last_updated']) is not distinct from
-       (to_jsonb(old)-array['last_seen_at','last_updated']) then new.last_updated:=old.last_updated;
-    else new.last_updated:=clock_timestamp(); end if;
-  end if;
-  return new;
+  return jsonb_build_object('inserted',inserted,'updated',updated,'unchanged',unchanged,
+    'failed',failed,'bans',results);
 end $$;
-drop trigger if exists trg_prepare_mtg_deck on public.mtg_decks;
-create trigger trg_prepare_mtg_deck before insert or update on public.mtg_decks
-for each row execute function public.prepare_mtg_deck();
 
-create or replace function public.upsert_cards(p_cards jsonb) returns integer
+-- Every ban in effect on a date, e.g. an event date: [{card_name, ban_type, banned_on, notes}].
+create or replace function public.bans_on(p_date date) returns jsonb
+language sql stable set search_path = '' as $$
+  select coalesce(jsonb_agg(jsonb_build_object('card_name',card_name,'ban_type',ban_type,
+    'banned_on',banned_on,'notes',notes) order by ban_type, card_name), '[]'::jsonb)
+  from public.bans
+  where banned_on <= p_date and (unbanned_on is null or p_date < unbanned_on);
+$$;
+
+-- Insert new cards; update one only when its back name or Scryfall page changed.
+create or replace function public.upsert_cards(p_cards jsonb) returns jsonb
 language plpgsql set search_path = '' as $$
-declare x jsonb; affected integer:=0;
+declare
+  x jsonb; v_name text; v_back text; v_url text; v_old public.cards;
+  inserted integer := 0; updated integer := 0; unchanged integer := 0;
 begin
-  if jsonb_typeof(p_cards) is distinct from 'array' or jsonb_array_length(p_cards)>2000 then
-    raise exception 'Expected an array of at most 2000 cards'; end if;
+  if jsonb_typeof(p_cards) is distinct from 'array' or jsonb_array_length(p_cards) > 2000 then
+    raise exception 'Expected an array of at most 2000 cards';
+  end if;
   for x in select value from jsonb_array_elements(p_cards) loop
-    insert into public.cards as old (oracle_id,name,face_names,layout,mana_cost,mana_value,
-      type_line,oracle_text,color_identity,legalities,faces,image_uri,scryfall_uri)
-    values ((x->>'oracle_id')::uuid,x->>'name',
-      array(select jsonb_array_elements_text(coalesce(x->'face_names','[]'))),
-      coalesce(x->>'layout','normal'),coalesce(x->>'mana_cost',''),
-      coalesce((x->>'mana_value')::numeric,0),coalesce(x->>'type_line',''),
-      coalesce(x->>'oracle_text',''),
-      array(select jsonb_array_elements_text(coalesce(x->'color_identity','[]'))),
-      coalesce(x->'legalities','{}'),coalesce(x->'faces','[]'),x->>'image_uri',x->>'scryfall_uri')
-    on conflict (oracle_id) do update set name=excluded.name,face_names=excluded.face_names,
-      layout=excluded.layout,mana_cost=excluded.mana_cost,mana_value=excluded.mana_value,
-      type_line=excluded.type_line,oracle_text=excluded.oracle_text,
-      color_identity=excluded.color_identity,legalities=excluded.legalities,faces=excluded.faces,
-      image_uri=excluded.image_uri,scryfall_uri=excluded.scryfall_uri,last_updated=clock_timestamp()
-    where (old.name,old.face_names,old.layout,old.mana_cost,old.mana_value,old.type_line,
-      old.oracle_text,old.color_identity,old.legalities,old.faces,old.image_uri,old.scryfall_uri)
-      is distinct from (excluded.name,excluded.face_names,excluded.layout,excluded.mana_cost,
-      excluded.mana_value,excluded.type_line,excluded.oracle_text,excluded.color_identity,
-      excluded.legalities,excluded.faces,excluded.image_uri,excluded.scryfall_uri);
-    affected:=affected+1;
-  end loop;
-  return affected;
-end $$;
-
-create or replace function public.upsert_mtg_deck(p_deck jsonb) returns jsonb
-language plpgsql set search_path = '' as $$
-declare p jsonb:=p_deck; e jsonb; previous jsonb; saved public.mtg_decks; action text;
-begin
-  if p->>'source' is distinct from 'mtgtop8' or p->>'format_id' is distinct from 'duel_commander'
-     then raise exception 'Only mtgtop8 Duel Commander payloads are accepted'; end if;
-  e:=p->'event';
-  if jsonb_typeof(e) is distinct from 'object' or nullif(btrim(p->>'parser_version'),'') is null
-     then raise exception 'Event and parser_version are required'; end if;
-  perform pg_advisory_xact_lock(hashtextextended('mtgtop8:deck:' || (p->>'source_deck_id'),0));
-  select to_jsonb(d)-array['last_seen_at','last_updated'] into previous from public.mtg_decks d
-    where source_deck_id=(p->>'source_deck_id')::bigint for update;
-  insert into public.mtg_decks (source_deck_id,deck_name,owner,cards,event_id,event_name,
-    event_date,event_location,player_count,platform,event_kind,placement_text,rank_min,rank_max,
-    result_kind,parser_version,raw_text)
-  values ((p->>'source_deck_id')::bigint,p->>'deck_name',coalesce(p->>'player_name',p->>'owner'),
-    p->'cards',(e->>'source_event_id')::bigint,e->>'title',(e->>'event_date')::date,
-    e->>'location',(e->>'player_count')::integer,coalesce(e->>'platform','unknown'),
-    coalesce(e->>'event_kind','unknown'),p->>'placement_text',(p->>'rank_min')::integer,
-    (p->>'rank_max')::integer,coalesce(p->>'result_kind','unknown'),p->>'parser_version',p->>'raw_text')
-  on conflict (source_deck_id) do update set deck_name=excluded.deck_name,owner=excluded.owner,
-    cards=excluded.cards,event_id=excluded.event_id,event_name=excluded.event_name,
-    event_date=excluded.event_date,event_location=excluded.event_location,
-    player_count=excluded.player_count,platform=excluded.platform,event_kind=excluded.event_kind,
-    placement_text=excluded.placement_text,rank_min=excluded.rank_min,rank_max=excluded.rank_max,
-    result_kind=excluded.result_kind,parser_version=excluded.parser_version,raw_text=excluded.raw_text,
-    import_state='ready',state_reason=null returning * into saved;
-  action:=case when previous is null then 'inserted'
-    when previous=(to_jsonb(saved)-array['last_seen_at','last_updated']) then 'unchanged' else 'updated' end;
-  return jsonb_build_object('id',saved.id,'deck_id',saved.deck_id,'action',action,'list_hash',saved.list_hash);
-end $$;
-
-create or replace function public.upsert_mtg_decks(p_decks jsonb) returns jsonb
-language plpgsql set search_path = '' as $$
-declare p jsonb; r jsonb; inserted integer:=0; updated integer:=0; unchanged integer:=0;
-begin
-  if jsonb_typeof(p_decks) is distinct from 'array' or jsonb_array_length(p_decks) not between 1 and 100 then
-    raise exception 'Expected a batch of 1 to 100 decks'; end if;
-  for p in select value from jsonb_array_elements(p_decks) loop
-    r:=public.upsert_mtg_deck(p);
-    case r->>'action' when 'inserted' then inserted:=inserted+1;
-      when 'updated' then updated:=updated+1; else unchanged:=unchanged+1; end case;
+    v_name := nullif(btrim(x->>'name'),'');
+    v_back := nullif(btrim(x->>'back_name'),'');
+    v_url := nullif(btrim(x->>'scryfall_url'),'');
+    if v_name is null then raise exception 'Each card needs a name'; end if;
+    perform pg_advisory_xact_lock(hashtextextended('cards:' || v_name, 0));
+    select * into v_old from public.cards where name = v_name for update;
+    if not found then
+      insert into public.cards (name, back_name, scryfall_url) values (v_name, v_back, v_url);
+      inserted := inserted + 1;
+    elsif (v_old.back_name, v_old.scryfall_url) is distinct from (v_back, v_url) then
+      update public.cards set back_name = v_back, scryfall_url = v_url,
+        last_updated = clock_timestamp() where name = v_name;
+      updated := updated + 1;
+    else
+      unchanged := unchanged + 1;
+    end if;
   end loop;
   return jsonb_build_object('inserted',inserted,'updated',updated,'unchanged',unchanged);
 end $$;
 
-create or replace function public.add_reviewed_alias(p_alias text,p_oracle_id uuid,p_note text)
-returns void language plpgsql set search_path = '' as $$
+-- Insert a deck, update it if anything changed, or leave it alone. Returns the action taken.
+create or replace function public.upsert_deck(p_deck jsonb) returns jsonb
+language plpgsql set search_path = '' as $$
+declare
+  p jsonb := p_deck;
+  v_id bigint;
+  v_main text := nullif(btrim(p_deck->>'main_commander'),'');
+  v_second text := nullif(btrim(p_deck->>'secondary_commander'),'');
+  v_companion text := nullif(btrim(p_deck->>'companion'),'');
+  v_platform text := coalesce(p_deck->>'platform','unknown');
+  v_kind text := coalesce(p_deck->>'event_kind','unknown');
+  v_total integer;
+  v_new public.decks;
+  v_old public.decks;
 begin
-  if nullif(btrim(p_alias),'') is null or nullif(btrim(p_note),'') is null then
-    raise exception 'Alias and review note are required'; end if;
-  update public.cards set aliases=coalesce((select jsonb_agg(a) from jsonb_array_elements(aliases) a
-    where public.normalize_card_name(a->>'name')<>public.normalize_card_name(p_alias)),'[]'::jsonb)
-    || jsonb_build_object('name',p_alias,'note',p_note),last_updated=clock_timestamp()
-    where oracle_id=p_oracle_id;
-  if not found then raise exception 'Unknown Oracle ID'; end if;
+  if coalesce(p->>'source','mtgtop8') <> 'mtgtop8'
+     or coalesce(p->>'format','duel_commander') <> 'duel_commander' then
+    raise exception 'Only mtgtop8 Duel Commander decks are accepted';
+  end if;
+  if jsonb_typeof(p->'source_deck_id') is distinct from 'number' then
+    raise exception 'source_deck_id is required';
+  end if;
+  v_id := (p->>'source_deck_id')::bigint;
+  if v_main is null then raise exception 'main_commander is required'; end if;
+  if v_second = v_main then raise exception 'The two commanders must be different cards'; end if;
+  if jsonb_typeof(p->'cards') is distinct from 'array' or exists (
+       select 1 from jsonb_array_elements(p->'cards') x
+       where nullif(btrim(x->>'name'),'') is null
+          or jsonb_typeof(x->'qty') is distinct from 'number'
+          or (x->>'qty')::numeric <= 0 or (x->>'qty')::numeric <> trunc((x->>'qty')::numeric)) then
+    raise exception 'cards must be a list of {name, qty} with whole positive quantities';
+  end if;
+  -- Merge repeated names and sort, so the same list always compares equal.
+  select coalesce(jsonb_agg(jsonb_build_object('name',name,'qty',qty) order by name),'[]'::jsonb),
+         coalesce(sum(qty),0)
+    into v_new.cards, v_total
+    from (select btrim(x->>'name') as name, sum((x->>'qty')::integer)::integer as qty
+          from jsonb_array_elements(p->'cards') x group by 1) merged;
+  v_total := v_total + 1 + (v_second is not null)::integer;
+  if v_total <> 100 then
+    raise exception 'Expected 100 cards including commanders; got %', v_total;
+  end if;
+  if exists (select 1 from jsonb_array_elements(v_new.cards) x where x->>'name' in (v_main, v_second))
+  then
+    raise exception 'A commander cannot also be in the main list';
+  end if;
+
+  v_new.main_commander := v_main;
+  v_new.secondary_commander := v_second;
+  v_new.companion := v_companion;
+  v_new.pilot := nullif(btrim(p->>'pilot'),'');
+  v_new.source_url := p->>'source_url';
+  v_new.event_name := nullif(btrim(p->>'event_name'),'');
+  v_new.event_date := (p->>'event_date')::date;
+  v_new.player_count := (p->>'player_count')::integer;
+  -- MTGO league lists are all 5-0 finishes, so every one counts as first.
+  v_new.placement := case when v_platform = 'mtgo' and v_kind = 'league' then '1'
+                          else nullif(btrim(p->>'placement'),'') end;
+  v_new.platform := v_platform;
+  v_new.event_kind := v_kind;
+
+  perform pg_advisory_xact_lock(hashtextextended('decks:' || v_id, 0));
+  select * into v_old from public.decks where source_deck_id = v_id for update;
+  if not found then
+    insert into public.decks (source_deck_id, main_commander, secondary_commander, companion,
+      pilot, cards, source_url, event_name, event_date, player_count, placement, platform,
+      event_kind)
+    values (v_id, v_new.main_commander, v_new.secondary_commander, v_new.companion, v_new.pilot,
+      v_new.cards, v_new.source_url, v_new.event_name, v_new.event_date, v_new.player_count,
+      v_new.placement, v_new.platform, v_new.event_kind);
+    return jsonb_build_object('source_deck_id', v_id, 'action', 'inserted');
+  end if;
+  if (v_old.main_commander, v_old.secondary_commander, v_old.companion, v_old.pilot, v_old.cards,
+      v_old.source_url, v_old.event_name, v_old.event_date, v_old.player_count, v_old.placement,
+      v_old.platform, v_old.event_kind)
+     is not distinct from
+     (v_new.main_commander, v_new.secondary_commander, v_new.companion, v_new.pilot, v_new.cards,
+      v_new.source_url, v_new.event_name, v_new.event_date, v_new.player_count, v_new.placement,
+      v_new.platform, v_new.event_kind) then
+    return jsonb_build_object('source_deck_id', v_id, 'action', 'unchanged');
+  end if;
+  update public.decks set main_commander = v_new.main_commander,
+    secondary_commander = v_new.secondary_commander, companion = v_new.companion,
+    pilot = v_new.pilot, cards = v_new.cards, source_url = v_new.source_url,
+    event_name = v_new.event_name, event_date = v_new.event_date,
+    player_count = v_new.player_count, placement = v_new.placement, platform = v_new.platform,
+    event_kind = v_new.event_kind, last_updated = clock_timestamp()
+  where source_deck_id = v_id;
+  return jsonb_build_object('source_deck_id', v_id, 'action', 'updated');
 end $$;
 
-create or replace function public.set_deck_state(p_source_deck_id bigint,p_state text,p_reason text)
-returns void language plpgsql set search_path = '' as $$
+-- A batch of up to 100 decks in one call. Each deck is checked on its own: one bad deck is
+-- reported as an error without stopping the others.
+create or replace function public.upsert_decks(p_decks jsonb) returns jsonb
+language plpgsql set search_path = '' as $$
+declare
+  p jsonb; r jsonb; results jsonb := '[]';
+  inserted integer := 0; updated integer := 0; unchanged integer := 0; failed integer := 0;
 begin
-  if p_state is null or p_state not in ('quarantined','removed') or nullif(btrim(p_reason),'') is null
-    then raise exception 'Use quarantined/removed and a reason'; end if;
-  perform pg_advisory_xact_lock(hashtextextended('mtgtop8:deck:' || p_source_deck_id,0));
-  update public.mtg_decks set import_state=p_state,state_reason=p_reason where source_deck_id=p_source_deck_id;
-  if not found then raise exception 'Source deck not found'; end if;
+  if jsonb_typeof(p_decks) is distinct from 'array'
+     or jsonb_array_length(p_decks) not between 1 and 100 then
+    raise exception 'Expected a batch of 1 to 100 decks';
+  end if;
+  for p in select value from jsonb_array_elements(p_decks) loop
+    begin
+      r := public.upsert_deck(p);
+    exception when others then
+      r := jsonb_build_object('source_deck_id', p->'source_deck_id', 'action', 'error',
+        'error', sqlerrm);
+    end;
+    results := results || jsonb_build_array(r);
+    case r->>'action'
+      when 'inserted' then inserted := inserted + 1;
+      when 'updated' then updated := updated + 1;
+      when 'unchanged' then unchanged := unchanged + 1;
+      else failed := failed + 1;
+    end case;
+  end loop;
+  return jsonb_build_object('inserted',inserted,'updated',updated,'unchanged',unchanged,
+    'failed',failed,'decks',results);
 end $$;
 
+-- Only the server-side service role may read, write, or call these functions.
 alter table public.cards enable row level security;
-alter table public.mtg_decks enable row level security;
-revoke all on public.cards,public.mtg_decks from public;
-revoke execute on function public.upsert_cards,public.upsert_mtg_deck,public.upsert_mtg_decks,
-  public.resolve_card_name,public.add_reviewed_alias,public.set_deck_state,public.prepare_mtg_deck from public;
-do $$ declare r text;
+alter table public.decks enable row level security;
+alter table public.bans enable row level security;
+revoke all on public.cards, public.decks, public.bans from public;
+revoke execute on function public.missing_cards(), public.upsert_cards(jsonb),
+  public.upsert_deck(jsonb), public.upsert_decks(jsonb), public.upsert_bans(jsonb),
+  public.bans_on(date) from public;
+do $$
+declare r text;
 begin
   foreach r in array array['anon','authenticated'] loop
-    if exists (select from pg_roles where rolname=r) then
-      execute format('revoke all on public.cards,public.mtg_decks from %I',r);
-      execute format('revoke execute on function public.upsert_cards,public.upsert_mtg_deck,
-        public.upsert_mtg_decks,public.resolve_card_name,public.add_reviewed_alias,
-        public.set_deck_state,public.prepare_mtg_deck from %I',r);
+    if exists (select from pg_roles where rolname = r) then
+      execute format('revoke all on public.cards, public.decks, public.bans from %I', r);
+      execute format('revoke execute on function public.missing_cards(), public.upsert_cards(jsonb),
+        public.upsert_deck(jsonb), public.upsert_decks(jsonb), public.upsert_bans(jsonb),
+        public.bans_on(date) from %I', r);
     end if;
   end loop;
-  if exists (select from pg_roles where rolname='service_role') then
-    grant select,insert,update on public.cards,public.mtg_decks to service_role;
-    grant execute on function public.upsert_cards,public.upsert_mtg_deck,public.upsert_mtg_decks,
-      public.resolve_card_name,public.add_reviewed_alias,public.set_deck_state,public.prepare_mtg_deck
-      to service_role;
+  if exists (select from pg_roles where rolname = 'service_role') then
+    grant select, insert, update on public.cards, public.decks, public.bans to service_role;
+    grant execute on function public.missing_cards(), public.upsert_cards(jsonb),
+      public.upsert_deck(jsonb), public.upsert_decks(jsonb), public.upsert_bans(jsonb),
+      public.bans_on(date) to service_role;
   end if;
 end $$;
-
-
--- 202611190002_commander_usage.sql
--- Query functions only; this script adds no tables.
-create or replace function public.commander_cohort(
-  p_ids uuid[],p_match text,p_from date,p_to date,p_platform text,p_kind text,p_min integer,p_rank integer
-) returns setof public.mtg_decks language plpgsql stable set search_path = '' as $$
-declare ids uuid[];
-begin
-  select array_agg(distinct x order by x) into ids from unnest(p_ids) x where x is not null;
-  if coalesce(cardinality(ids),0) not between 1 and 2 or cardinality(ids)<>cardinality(p_ids)
-     or p_match is null or p_match not in ('exact','contains')
-     or (p_match='contains' and cardinality(ids)<>1) then
-    raise exception 'Use one/two distinct commander IDs; contains mode accepts one'; end if;
-  if p_from is null or p_to is null or p_to<=p_from
-     or (p_min is not null and p_min<1) or (p_rank is not null and p_rank<1)
-     or (p_platform is not null and p_platform not in ('paper','mtgo','other_online','unknown'))
-     or (p_kind is not null and p_kind not in ('tournament','league','unknown')) then
-    raise exception 'Invalid date range or cohort filters'; end if;
-  return query select d.* from public.mtg_decks d where import_state='ready'
-    and event_date>=p_from and event_date<p_to
-    and ((p_match='exact' and commander_oracle_ids=ids)
-      or (p_match='contains' and commander_oracle_ids @> ids))
-    and (p_platform is null or platform=p_platform)
-    and (p_kind is null or event_kind=p_kind)
-    and (p_min is null or player_count>=p_min)
-    and (p_rank is null or (event_kind='tournament' and result_kind='tournament_finish' and rank_max<=p_rank));
-end $$;
-
-create or replace function public.get_commander_card_usage(
-  p_commander_ids uuid[],p_match_mode text default 'exact',
-  p_date_from date default current_date-89,p_date_to date default current_date+1,
-  p_platform text default null,p_event_kind text default null,
-  p_min_players integer default null,p_max_rank integer default null,
-  p_include_lands boolean default true,p_include_basics boolean default false,
-  p_limit integer default 50,p_offset integer default 0
-) returns jsonb language plpgsql stable set search_path = '' as $$
-declare result jsonb;
-begin
-  if p_limit is null or p_limit not between 1 and 200 or p_offset is null
-     or p_offset not between 0 and 100000 or p_include_lands is null or p_include_basics is null
-    then raise exception 'Invalid pagination or land filters'; end if;
-  with eligible as materialized (
-    select * from public.commander_cohort(p_commander_ids,p_match_mode,p_date_from,p_date_to,
-      p_platform,p_event_kind,p_min_players,p_max_rank)
-  ), counts as (
-    select x.oracle_id,count(*) decks_with_card,sum(x.qty) total_copies from eligible d
-    cross join lateral jsonb_to_recordset(d.cards) as x(oracle_id uuid,section text,qty integer)
-    where x.section='Deck' group by x.oracle_id
-  ), ranked as (
-    select c.oracle_id,c.name,c.image_uri,c.type_line,n.decks_with_card,n.total_copies,
-      round(100.0*n.decks_with_card/nullif((select count(*) from eligible),0),2) inclusion_percentage
-    from counts n join public.cards c using (oracle_id)
-    where (p_include_lands or not c.is_land) and (p_include_basics or not c.is_basic_land)
-    order by n.decks_with_card desc,c.oracle_id limit p_limit offset p_offset
-  ) select jsonb_build_object(
-    'eligible_decks',(select count(*) from eligible),
-    'distinct_events',(select count(distinct event_id) from eligible),
-    'known_player_labels',(select count(distinct owner) from eligible where owner is not null),
-    'observed_date_from',(select min(event_date) from eligible),
-    'observed_date_to',(select max(event_date) from eligible),
-    'last_checked_at',(select max(last_seen_at) from eligible),
-    'last_source_change_at',(select max(last_updated) from eligible),
-    'filters',jsonb_build_object('commander_ids',p_commander_ids,'match_mode',p_match_mode,
-      'date_from',p_date_from,'date_to_exclusive',p_date_to,'platform',p_platform,
-      'event_kind',p_event_kind,'min_players',p_min_players,'max_rank',p_max_rank,
-      'include_lands',p_include_lands,'include_basics',p_include_basics),
-    'limit',p_limit,'offset',p_offset,
-    'cards',coalesce((select jsonb_agg(to_jsonb(r) order by decks_with_card desc,oracle_id)
-      from ranked r),'[]'::jsonb)) into result;
-  return result;
-end $$;
-
-create or replace function public.get_commander_decks(
-  p_commander_ids uuid[],p_match_mode text default 'exact',
-  p_date_from date default current_date-89,p_date_to date default current_date+1,
-  p_platform text default null,p_event_kind text default null,
-  p_min_players integer default null,p_max_rank integer default null,
-  p_card_id uuid default null,p_limit integer default 50,p_offset integer default 0
-) returns jsonb language plpgsql stable set search_path = '' as $$
-declare result jsonb;
-begin
-  if p_limit is null or p_limit not between 1 and 200 or p_offset is null
-     or p_offset not between 0 and 100000 then raise exception 'Invalid pagination'; end if;
-  with filtered as (
-    select d.* from public.commander_cohort(p_commander_ids,p_match_mode,p_date_from,p_date_to,
-      p_platform,p_event_kind,p_min_players,p_max_rank) d
-    where p_card_id is null or cards @> jsonb_build_array(jsonb_build_object(
-      'section','Deck','oracle_id',p_card_id))
-  ), page as (
-    select id,deck_id,deck_name,owner,event_date,event_name,source_url,placement_text from filtered
-    order by event_date desc,id limit p_limit offset p_offset
-  ) select jsonb_build_object('total',(select count(*) from filtered),'limit',p_limit,
-    'offset',p_offset,'decks',coalesce((select jsonb_agg(to_jsonb(x) order by event_date desc,id)
-      from page x),'[]'::jsonb)) into result;
-  return result;
-end $$;
-
-revoke execute on function public.commander_cohort,public.get_commander_card_usage,
-  public.get_commander_decks from public;
-do $$ declare r text;
-begin
-  foreach r in array array['anon','authenticated'] loop
-    if exists (select from pg_roles where rolname=r) then
-      execute format('revoke execute on function public.commander_cohort,
-        public.get_commander_card_usage,public.get_commander_decks from %I',r);
-    end if;
-  end loop;
-  if exists (select from pg_roles where rolname='service_role') then
-    grant execute on function public.commander_cohort,public.get_commander_card_usage,
-      public.get_commander_decks to service_role;
-  end if;
-end $$;
-notify pgrst,'reload schema';
 
 
 COMMIT;

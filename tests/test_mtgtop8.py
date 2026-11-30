@@ -3,7 +3,8 @@ from pathlib import Path
 import pytest
 from bs4 import BeautifulSoup
 
-from dc_importer.mtgtop8 import INDEX, ParseError, parse_deck, parse_event, parse_index
+from dc_importer.models import deck_row
+from dc_importer.mtgtop8 import INDEX, ParseError, event_url, parse_deck, parse_event, parse_index
 
 SAMPLES = Path(__file__).parent / "fixtures" / "mtgtop8"
 
@@ -26,7 +27,6 @@ def test_real_source_lists(name, event_id, deck_id, commanders, platform):
     assert parsed["source_deck_id"] == deck_id
     assert sum(c["quantity"] for c in parsed["cards"] if c["zone"] in {"main", "commander"}) == 100
     assert sum(c["zone"] == "commander" for c in parsed["cards"]) == commanders
-    assert parsed["source_cards"] and parsed["raw_text"]
 
 
 def test_relative_deck_links_and_league_labels():
@@ -63,6 +63,18 @@ def test_main_listing_excludes_featured_old_events_and_preserves_pagination():
     assert result.all_url == INDEX + "&meta=56&a="
 
 
+def test_year_archive_links_are_discovered_by_label_without_hardcoded_meta_ids():
+    html = sample("index").replace(
+        "</body>",
+        '<a href="?f=EDH&amp;meta=901">All 2025 Decks</a>'
+        '<a href="?f=EDH&amp;meta=902">All 2026 Decks</a>'
+        '<a href="?f=MOD&amp;meta=903">All 2024 Decks</a></body>',
+    )
+    parsed = parse_index(html)
+    assert parsed.year_urls == {2025: INDEX + "&meta=901", 2026: INDEX + "&meta=902"}
+    assert parsed.all_url == INDEX + "&meta=56&a="
+
+
 def test_fail_closed_on_wrong_format_id_or_incomplete_list():
     with pytest.raises(ParseError, match="not Duel Commander"):
         parse_deck(sample("single").replace("Duel Commander", "Pauper"), 94041)
@@ -80,3 +92,11 @@ def test_unknown_card_section_is_rejected():
     html = sample("single").replace("35 LANDS", "UNRECOGNIZED SECTION")
     with pytest.raises(ParseError, match="section"):
         parse_deck(html, 94041)
+
+
+def test_real_league_list_becomes_a_first_place_row():
+    parsed = parse_deck(sample("league"), 93856, 912701)
+    row = deck_row(parsed, event_url(93856, 912701))
+    assert row["platform"] == "mtgo" and row["event_kind"] == "league"
+    assert row["placement"] == "1"
+    assert sum(card["qty"] for card in row["cards"]) == 99

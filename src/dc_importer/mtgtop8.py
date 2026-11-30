@@ -1,17 +1,16 @@
 """Extract the selected Duel Commander deck, never navigation or other formats."""
 
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date, datetime
 from urllib.parse import parse_qs, urlencode, urljoin, urlparse
 
 from bs4 import BeautifulSoup
 
-from .models import validate_deck
+from .models import check_deck
 
 BASE = "https://mtgtop8.com"
 INDEX = BASE + "/format?f=EDH"
-PARSER_VERSION = "mtgtop8-html-v1"
 DATE = re.compile(r"\b\d{2}/\d{2}/(?:\d{4}|\d{2})\b")
 
 
@@ -50,6 +49,7 @@ class IndexPage:
     events: list[dict]
     next_url: str | None
     all_url: str | None
+    year_urls: dict[int, str] = field(default_factory=dict)
 
 
 @dataclass
@@ -97,20 +97,24 @@ def parse_index(html: str, url: str = INDEX) -> IndexPage:
             )
             break
     next_url = all_url = None
+    year_urls = {}
     for link in soup.select("a[href]"):
         label = link.get_text(" ", strip=True)
-        if label not in {"Next", "All Commander decks"}:
+        year = re.fullmatch(r"All (\d{4}) Decks", label)
+        if label not in {"Next", "All Commander decks"} and year is None:
             continue
         candidate, query = source_link(link["href"], url)
         if query.get("f") != ["EDH"]:
             continue
         if label == "Next":
             next_url = candidate
+        elif year is not None:
+            year_urls[int(year[1])] = candidate
         else:
             all_url = candidate
     if not events:
         raise ParseError("No event rows found; the listing layout may have changed")
-    return IndexPage(list(events.values()), next_url, all_url)
+    return IndexPage(list(events.values()), next_url, all_url, year_urls)
 
 
 def parse_event(html: str, expected_event_id: int) -> EventPage:
@@ -232,11 +236,8 @@ def parse_deck(html: str, event_id: int, expected_deck_id: int | None = None) ->
         )
     payload = {
         "source": "mtgtop8",
-        "format_id": "duel_commander",
-        "parser_version": PARSER_VERSION,
         "event": event.event,
         **event.decks[event.selected_id],
         "cards": cards,
-        "raw_text": "\n".join(f"{c['zone']}: {c['quantity']} {c['name']}" for c in cards),
     }
-    return validate_deck(payload)
+    return check_deck(payload)

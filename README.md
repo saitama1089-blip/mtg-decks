@@ -1,36 +1,32 @@
 # Duel Commander data
 
-Two ordinary Supabase tables, following the existing PauperBrews deck-storage pattern:
+Three Supabase tables, kept deliberately simple:
 
-| Table | One row per | Stored data |
+| Table | One row per | Columns |
 | --- | --- | --- |
-| `mtg_decks` | MTGTop8 deck ID | Player, commander(s), event details, JSON decklist, timestamps |
-| `cards` | Scryfall Oracle ID | Card names, faces, types, images, legality, reviewed aliases |
+| `decks` | MTGTop8 deck | id, source, source_deck_id, main_commander, secondary_commander, companion, pilot, cards (JSON), format, source_url, event_name, event_date, player_count, placement, platform, event_kind, created_at, last_updated |
+| `cards` | Card | name (front face), back_name, scryfall_url, created_at, last_updated |
+| `bans` | Ban period | id, format, card_name, ban_type (`banned`, `banned_as_commander`, or `banned_as_companion`), banned_on, unbanned_on, source_url, unban_source_url, notes, created_at, last_updated |
 
 Project: `djayrdiyastspmoaqkml`. Source scope: **MTGTop8 Duel Commander only**.
-There are no separate event, revision, queue, or logging tables. A corrected deck updates its
-existing row. The current list is retained; historical revisions are not stored.
+A corrected deck updates its existing row; history is not kept. More card data can be added to
+`cards` later as the main project needs it.
 
-**Deployment:** installed in this Supabase project on November 19, 2026, through its authenticated
-MCP connection. Supabase migration: `20261120030316_create_duel_commander_decks_and_cards`.
-Verified both tables, insert/update/query function permissions, and a live Python REST usage query.
-The Python worker below imports real published lists into this schema.
+**Deployment:** this schema replaced the earlier `mtg_decks`/`cards` tables on November 20, 2026
+(their data and functions were backed up locally to `data/backup-20261120-old-schema/`).
 
-## Create the tables once
+## Create the tables
 
-Run [supabase/bootstrap.sql](supabase/bootstrap.sql) in the new project's SQL Editor.
-The script creates the two tables, indexes, timestamp/validation trigger, and RPC functions in
-one transaction. It is safe to rerun for this schema and refuses a table from another schema.
-It never drops existing user data. The previous eight-table draft was not deployed to this project.
-
-Alternatively, configure the project's PostgreSQL connection as `SUPABASE_DB_URL` in `.env` and run:
+Run [supabase/bootstrap.sql](supabase/bootstrap.sql) in the project's SQL Editor, or set the
+project's PostgreSQL connection as `SUPABASE_DB_URL` in `.env` (the session-pooler URL) and run:
 
 ```bash
 python -m dc_importer migrate
 ```
 
-A Supabase REST secret is sufficient for normal inserts, updates, and queries **after** this SQL
-has been applied. Creating tables requires the SQL Editor or a PostgreSQL connection.
+The script creates all three tables and their RPC functions in one transaction and is safe to rerun.
+On its first run it drops the earlier `mtg_decks`/`cards` schema; it refuses to touch a `decks` or
+`cards` table that belongs to something else. Normal imports only need the REST secret key.
 
 ## Python setup
 
@@ -48,161 +44,287 @@ It sends opaque secret keys in the `apikey` header. Credentials are never commit
 
 ## MTGTop8 scraper and Actions
 
-[Import MTGTop8 Duel Commander](.github/workflows/mtgtop8-sync.yml) runs hourly at minute 17
-and supports **Run workflow** for a manual batch. It discovers the latest 14 days of events,
-imports up to 50 published decks per run, and checks known lists for corrections every 24 hours.
-GitHub schedules can be delayed; the next run resumes saved work.
-Change the cron to `17 12 * * *` for a daily run at 12:17 UTC.
+[Import MTGTop8 Duel Commander](.github/workflows/mtgtop8-sync.yml) runs daily at 12:17 UTC
+and supports **Run workflow** for a manual run. It finds the events from the last 3 days,
+fetches every published deck in them, and saves the decks 100 at a time with the
+`upsert_decks` RPC. The database decides whether each deck is `inserted`, `updated`, or
+`unchanged`, so re-importing a period is always safe. After the decks, it stores the cards they
+use that are not in `cards` yet. Events published more than 3 days late need a manual run with
+`since`.
 
 The only required repository Actions secret is `SUPABASE_SECRET_KEY`, from this dedicated
 project. The project URL/reference are fixed in the workflow. The existing migration workflow
 uses a separate database credential and is not needed for scraping.
 
 The [first live Actions run](https://github.com/saitama1089-blip/mtg-decks/actions/runs/44669852550)
-successfully imported four lists, including a partner-commander list, and saved its checkpoint.
+successfully imported four lists, including a partner-commander list.
 The initial local/Actions pilots populated eight decks and 459 distinct card records across two
-events. A repeat local import returned `unchanged`, and a live commander-usage query succeeded.
+events. A repeat local import returned `unchanged`.
 
 ```bash
 # Preview source parsing, with no database writes or Scryfall requests.
 python -m dc_importer scrape --dry-run --max-decks 5
 
-# Normal incremental import; a card-catalog download is not required first.
+# The scheduled import: every deck from the last 3 days.
 python -m dc_importer scrape
 
-# Target one event, or recheck it immediately, bypassing the 24-hour cache.
-python -m dc_importer scrape --event-id 94041 --force
+# One event.
+python -m dc_importer scrape --event-id 94041
 
-# Historical import: repeat the same command to work through bounded batches.
-python -m dc_importer scrape --since 2026-08-22
+# Reimport one day (November 18) only.
+python -m dc_importer scrape --since 2026-11-18 --until 2026-11-19
 
 # A complete calendar month, excluding November 1 and later.
-python -m dc_importer scrape --since 2026-10-01 --until 2026-11-01
+python -m dc_importer scrape --since 2026-10-01 --until 2026-11-01 --full-window
 ```
 
-Manual workflow inputs expose the date window, historical start, deck batch size, event ID,
-preview mode, and forced refresh. A historical run follows the site's **All Commander decks**
-link and its pagination. Historical work outside the normal 14-day window must be resumed
-with the same `--since` value (or manual workflow input). Initial runs are bounded batches,
-not a claim that every deck in the requested period has already been imported.
+An ordinary single-window run reads the source for its whole window: one page per
+deck, with MTGTop8 requests at least five seconds apart. Monthly runs save their discovery
+inventory and completed-month reports as described below. A day is roughly 30 decks (about three
+minutes); a month is roughly 900 decks (about 80 minutes). Events are processed oldest first.
+If a limit or Ctrl+C stops a run, the report's `resume_since` is the date of the event that was
+in progress; rerun with `--since` set to it (and the same `--until`) to continue. Decks that were
+already sent come back `unchanged`.
 
-For a one-off complete-month trial, set workflow inputs `since=2026-10-01`,
-`until=2026-11-01`, and `full_window=true`. This mode replaces the ordinary batch limits
-with caps of 10,000 decks/events, 500 listing pages, 10,000 upstream requests, and 90 minutes.
-It retains robots/rate-limit checks and saves the same checkpoint. These are execution caps,
-not a claim about how much data exists; rerun the same window if a cap leaves work pending.
-Ordinary hourly runs retain their 50-deck/15-minute limits.
+Manual workflow inputs expose the date window, deck cap, event ID, and preview mode. A run with
+`since` (or a lookback over 14 days) uses the site's **All YYYY Decks** listing when the
+window falls within a single year and that year link is available. This avoids walking
+through newer years to reach an older window. Multi-year windows, or years without a source
+link, follow **All Commander decks**; otherwise the worker follows the recent listing.
 
-The report includes elapsed seconds, decks per minute, and window-wide counts of discovered,
-processed, pending, and failed events/decks. Pending counts include records waiting for a retry.
-`coverage_complete` is true only after listing discovery and every discovered record in the
-window succeed. Live progress appears in the Action logs while it runs.
+`--full-window` raises the safety caps to 10,000
+decks/events, 500 listing pages, 10,000 upstream requests, and 90 minutes. Without it a run
+allows 20 listing pages, 500 events, 2,000 decks, 3,000 requests, and 30 minutes. Explicit
+limits such as `--max-decks 10` override either preset. These are execution caps, not a claim
+about how much data exists. The workflow input `full_window=true` uses the larger caps with
+a 180-minute import budget and a 195-minute job timeout, allowing time to finish a busy month.
+
+The report includes elapsed seconds, decks per minute, events and decks found, and the
+inserted/updated/unchanged counts. `coverage_complete` is true only when discovery finished and
+every deck in the window was sent without errors.
+
+While it runs, the console (or Action log) shows a timestamped line for each listing page,
+each event, and each deck as it is fetched, so a new line appears about every five seconds.
+Each batch save shows what the database did with its decks, and the card step shows what it
+looked up and stored. A progress summary with
+the time left follows every few events, and the run ends with totals and, if it stopped early,
+the `--since` value to continue from. `--verbose` also shows every request and the wait before it:
+
+```text
+09:17:35 [event 2/2] 2026-10-09 MTGO League (#91958): 3 decks, mtgo
+09:17:35   deck 1/3 #898323 Aminatou, the Fateshifter by Professor-Rex (place 1): ready (4 waiting to be saved)
+09:17:45 Saved 6 decks: 6 new, 0 updated, 0 unchanged
+09:17:46 Cards: 39 names used by decks are not in the cards table yet
+09:17:47 Cards: stored 39 new cards
+```
+
+Card names: decks name every card by its front face, which is also `cards.name`; `back_name`
+holds the other face. MTGTop8 writes both faces with one slash (`Fire / Ice`), stored as `Fire`.
+A plain name such as `Demonic Tutor` is the card Demonic Tutor and never the back of
+`Emeritus of Woe // Demonic Tutor`: Scryfall's answer is only stored if its front name is the
+name a deck used.
+A name the exact lookup misses gets one retry with Scryfall's fuzzy search. The match is kept
+only if it has the same letters and digits (ignoring case, spaces, punctuation, and accents), and
+it is stored under the deck's spelling so the deck matches it: MTGTop8's `With Great Power...`
+is Scryfall's `With Great Power . . .`. A fuzzy answer that is a different card is reported and
+not stored.
+
+The production import workflow runs daily at 06:17 America/El_Salvador (12:17 UTC), checking
+the last three days. Local runs and the workflow use the same general entry point,
+`import_mtgtop8.py`. Dates are parameters:
+
+```powershell
+.\.venv\Scripts\python.exe .\import_mtgtop8.py scrape --help
+.\.venv\Scripts\python.exe .\import_mtgtop8.py scrape --since 2026-10-01 --until 2026-11-01 --full-window --report data/october-local-report.json
+```
+
+The entry point locates `src/` itself; an editable package installation is not required.
+Use the project's virtual-environment Python so dependencies are available. `--help` makes
+no requests or database writes. `--until` is exclusive: November 1 includes all of October 31.
+Change the dates for any other period, for example `--since 2026-01-01 --until 2027-01-01`.
+The final report is saved to `--report`.
+
+To import **all November 2026**, use the dedicated launcher:
+
+```powershell
+.\.venv\Scripts\python.exe .\run_november_local.py --check
+.\.venv\Scripts\python.exe .\run_november_local.py
+```
+
+It imports events from November 1 through November 30 (`--until 2026-12-01`, exclusive),
+with a three-hour runtime allowance and a report at `data/november-local-report.json`.
+Rerunning safely updates existing decks. To continue a stopped run, pass its reported date,
+for example `--since 2026-11-15`. `--dry-run` previews without database writes and saves a
+separate `data/november-local-preview-report.json`. `--html-cache data/mtgtop8-pages` is optional.
+Events published later can be picked up by rerunning the launcher.
+
+To import all of **2025 in twelve monthly batches with one command**, run locally:
+
+```powershell
+.\.venv\Scripts\python.exe .\import_mtgtop8.py scrape --monthly --since 2025-01-01 --until 2026-01-01 --html-cache data/mtgtop8-pages --report data/2025-import.json
+```
+
+The worker first discovers **all events in the requested range once**, using the 2025 archive.
+The listing is newest first, so discovery walks December back to January, collecting all
+2025 events. Each page logs the year, its date range, and the cumulative unique-event count.
+After discovery completes it prints the event counts for all twelve months, then imports
+January through December. Monthly imports use the saved events and make **no listing scans**.
+
+The full-window limits apply, with a default of 180 minutes **for discovery and for each
+month separately**. Explicit limits still override these defaults. The existing
+five-second minimum spacing (or a longer robots crawl delay) carries across months. This
+command only imports events dated in 2025; existing 2026 rows remain in the database.
+
+`data/2025-import-events.json` is the event inventory: IDs, dates, names, source URLs, and the
+next listing page to read. It is saved atomically after each page. A partial inventory is
+never used for deck imports. Rerunning the **same command** resumes interrupted discovery
+at its next page, or reuses the completed inventory without scanning again. A listing-page
+cap requires increasing `--max-pages` to continue beyond that cap.
+
+`data/2025-import.json` is the overall report; `data/2025-import-months/2025-01.json`, etc.
+hold individual months. After discovery, reruns skip completed months whose event inventory
+still matches, and retry unfinished months from their start. Previously saved decks return
+`unchanged`. Keep the inventory and reports to preserve this restart behavior. Reports from
+the earlier runner without an inventory fingerprint are rechecked once.
+
+To check for late-published events, add `--refresh-events` to the same monthly command. This
+rebuilds discovery and retries months whose event lists changed, while skipping unchanged
+completed months. To refresh deck contents for an already completed month, use an ordinary
+single-window import. Event and deck dates are checked again before saving; monthly event
+totals must equal the unique yearly inventory before overall coverage can be complete.
+
+An upstream failure, execution limit, or incomplete discovery stops the sequence. Individual
+bad source lists are recorded while later months continue. The overall command exits with an
+error if any month remains incomplete or its card lookup failed. Check `coverage_complete`,
+the per-month errors, and `cards_not_found`; unknown card names do not block deck imports.
+Overall inserted/updated/unchanged and request counters cover this invocation only, excluding
+skipped months and including discovery requests. A dry run (`--dry-run`) writes separate
+preview month reports and never marks a month complete; its event inventory can be reused
+by the real import. Monthly mode requires both dates and cannot use `--event-id`.
+
+Run this locally: the existing Actions workflow's timeout is intended for a single window.
+
+The equivalent installed-module command for a single window is:
+
+```bash
+python -m dc_importer scrape --since 2026-10-01 --until 2026-11-01 --full-window --report data/october-local-report.json
+```
+
+`run_october_local.py` wraps the October import. Its progress appears in the console and is
+also saved to `data/october-local-*.log`. Run it with the project's Python
+(`.\.venv\Scripts\python.exe run_october_local.py`); plain `py` uses a Python without the
+dependencies. When it is stopped it prints the command to continue, for example
+`.\.venv\Scripts\python.exe run_october_local.py --since 2026-10-15`.
+
+`--html-cache DIR` is optional. It saves fetched pages and reuses them for 24 hours (listing
+pages for five minutes), which makes an immediate rerun of the same window fast. Without it,
+every run reads the live source.
 
 The worker reads server-rendered HTML, honors the source's robots directives, and spaces
-MTGTop8 requests at least five seconds apart. One run allows at most five listing pages,
-20 event manifests, 50 decks, 150 total upstream requests, and 15 minutes by default.
-Scryfall's collection API resolves exact card/face names in batches of at most 75; identities
-and card metadata are cached for 24 hours. Only cards needed by imported decks are seeded.
+MTGTop8 requests at least five seconds apart. Decks are saved first, without waiting for their
+cards. Then `missing_cards` lists every name the decks use that `cards` lacks; those are looked
+up with Scryfall's collection API (75 names per request) and stored in one `upsert_cards` call.
+Names Scryfall does not know are reported and stay listed by `missing_cards`; their decks are
+still saved. If a run stops before its card step, run it on its own at any time:
+
+```powershell
+.\.venv\Scripts\python.exe .\import_mtgtop8.py sync-cards
+```
 
 Source format and selected deck IDs are checked. A main list plus its one/two commanders
-must total 100. MTGO League display labels do not become tournament placements. Unresolved or
-ambiguous names, incomplete lists, and changed layouts produce errors and a per-record
-retry delay of 1-24 hours; they never replace an existing valid list. A reviewed alias can
-be added with `add-alias`, then retried with `--force`.
-
-`data/mtgtop8-state.json` holds discovery cursors, queues, retry times, request timing, and
-the public card cache. Actions restores and saves this file even after partial/failed runs.
-Preview and live Actions caches are separate. No database tables are added for job state.
-Cache loss safely replays database upserts. Keep a fixed `--state` path when resuming locally;
-use a separate path for local previews if you want an independent discovery checkpoint.
+must total 100. Every MTGO league list is stored with placement `1`. Unresolved or
+ambiguous names, incomplete lists, and changed layouts are reported as errors for that deck and
+never replace an existing valid list; the next run simply tries again.
 
 Each run writes `data/run-report.json` and an Actions summary. Reports are downloadable as
-artifacts for 14 days. `success` means the discovered, due work within the requested window
-finished; `partial` means a configured limit left work queued. Both exit successfully.
-`error` makes the Action fail and records the affected IDs or upstream failure.
-HTTP 403/challenges stop the run; HTTP 429 also persists a cooldown. There is no bypass.
+artifacts for 14 days. `success` means every deck in the window was sent; `partial` means a
+limit stopped the run (see `resume_since`). Both exit successfully. `error` makes the Action
+fail and records the affected IDs or upstream failure. HTTP 403, HTTP 429, and access
+challenges stop the run. There is no bypass.
+
+## Banned cards
+
+`bans` holds the Duel Commander ban history, one row per ban period, so analysis can tell
+whether a card was legal on an event's date. A card is banned on date D when
+`banned_on <= D and (unbanned_on is null or D < unbanned_on)`; the unban date itself is legal.
+A card banned, unbanned, and banned again has two rows. Moving between ban types ends one
+period and starts another: `banned` (not allowed at all), `banned_as_commander` (allowed in the
+99), or `banned_as_companion` (allowed except as companion; introduced 2026-03-30 for Lutri).
+
+History starts in 2024. A card that was already banned before then has `banned_on`
+2024-01-01 and the note `banned before 2024`; its real earlier date is not recorded.
+
+The history lives in a reviewed file,
+[supabase/seed/duel_commander_bans.csv](supabase/seed/duel_commander_bans.csv), with the
+announcement for every change. After a banlist update, edit the file (add the new period, or
+fill in `unbanned_on` and `unban_source_url` for an unban) and load it:
+
+```powershell
+.\.venv\Scripts\python.exe .\import_mtgtop8.py load-bans
+.\.venv\Scripts\python.exe .\import_mtgtop8.py check-bans
+```
+
+`load-bans` checks the file (front-face names, dates, no overlapping periods), sends it to the
+`upsert_bans` RPC, which decides insert, update, or unchanged for each period, and then stores
+any banned card missing from `cards`. `check-bans` is read-only: it compares today's `banned`
+cards with Scryfall's Duel Commander legality and exits with an error when they differ, which
+usually means an update is missing from the file. `bans_on(p_date)` returns every ban in
+effect on a date.
+
+Decks that used a card banned (for that slot) on their event date; this should be empty, so
+any row points to a bad source list or an event that used other rules:
+
+```sql
+select d.source_deck_id, d.event_date, used.name, b.ban_type
+from public.decks d
+cross join lateral (
+  select x->>'name' as name, 'main' as slot from jsonb_array_elements(d.cards) x
+  union all select d.main_commander, 'commander'
+  union all select d.secondary_commander, 'commander'
+  union all select d.companion, 'companion') used
+join public.bans b on b.card_name = used.name
+ and b.banned_on <= d.event_date and (b.unbanned_on is null or d.event_date < b.unbanned_on)
+ and (b.ban_type = 'banned'
+      or (b.ban_type = 'banned_as_commander' and used.slot = 'commander')
+      or (b.ban_type = 'banned_as_companion' and used.slot = 'companion'));
+```
+
+From 2025-11-24 the file follows duelcommander.org, the list Magic Online and Scryfall use; the
+Duel Commander committee split in late 2025 and mtgdc.info published a different list from that
+date. See [the research notes](supabase/seed/duel_commander_bans_sources.md).
 
 ## Inserts and updates
 
-The normal write pattern is one RPC call with a payload:
+All reads and writes go through RPC functions; the importer never writes to a table directly.
+
+| RPC | What it does |
+| --- | --- |
+| `upsert_decks(p_decks)` | Saves 1-100 decks in one call and returns each deck's action: `inserted`, `updated`, `unchanged`, or `error` with the reason. One bad deck does not block the others. |
+| `upsert_deck(p_deck)` | The same for a single deck. |
+| `upsert_cards(p_cards)` | Inserts new cards; updates one only if its back name or Scryfall page changed. |
+| `missing_cards()` | Every card name used by a deck or a ban that is not in `cards` yet. |
+| `upsert_bans(p_bans)` | Saves ban periods; returns each one's action. Overlapping periods of the same card and ban type are rejected. |
+| `bans_on(p_date)` | Every ban in effect on a date. |
 
 ```python
-supabase.rpc("upsert_mtg_deck", {"p_deck": payload}).execute()
-supabase.rpc("upsert_cards", {"p_cards": card_batch}).execute()
+card = {"name": "Fire", "back_name": "Ice", "scryfall_url": "https://scryfall.com/card/..."}
+supabase.rpc("upsert_cards", {"p_cards": [card]}).execute()
+supabase.rpc("upsert_decks", {"p_decks": [deck_row, ...]}).execute()
 ```
 
-`upsert_mtg_deck` uses `INSERT ... ON CONFLICT (source_deck_id) DO UPDATE` and returns
-`inserted`, `updated`, or `unchanged`. It keeps the same deck row/UUID when the list changes.
-`upsert_mtg_decks` accepts an atomic batch of 1-100 decks. An invalid deck rolls back that batch.
-`upsert_cards` inserts or updates up to 2,000 card records by `oracle_id`.
+See [tests/fixtures/deck.json](tests/fixtures/deck.json) for a complete deck row. Its `cards` is
+the main deck only, as `[{"name": "Island", "qty": 9}, ...]`; commanders and the companion have
+their own columns. Card names do not need to exist in `cards` yet; `missing_cards` lists them.
 
-Load the card catalog first, then decks:
-
-```bash
-python -m dc_importer load-cards data/oracle-cards.jsonl.gz --dry-run
-python -m dc_importer load-cards data/oracle-cards.jsonl.gz
-python -m dc_importer load-decks data/decks.json --dry-run
-python -m dc_importer load-decks data/decks.json
-```
-
-Card input accepts Scryfall Oracle JSON arrays, JSONL, or gzip JSONL and streams large files.
-Catalog batches commit separately; repeating a partially completed catalog load is safe.
-The [Scryfall metadata endpoint](https://api.scryfall.com/bulk-data/oracle_cards) provides its
-current download location. All relevant Oracle cards are included, without an Arena-only filter.
-
-See [tests/fixtures/deck.json](tests/fixtures/deck.json) for the deck payload's source/event fields.
-Its IDs are synthetic test data. The `cards` array can use the PauperBrews shape:
-
-```json
-[
-  {"section":"Commander", "qty":1, "name":"Ertai Resurrected"},
-  {"section":"Deck", "qty":1, "name":"Counterspell"}
-]
-```
-
-That fragment illustrates the format; a complete main list plus commander must total 100.
-Names are resolved exactly against the card catalog and its face names/reviewed aliases.
-For resolved source data, each entry can instead contain `oracle_id`, `zone`, and `quantity`.
-The database stores canonical `{section, qty, name, oracle_id}` entries and combines repeated
-lines. It derives commander IDs, commander display text, total cards, the source URL, and a
-list hash. Commander pairs are order independent. Companion/sideboard/maybeboard rows remain
-separate from the main 100-card count.
-
-On a repeat import, `last_seen_at` advances. `last_updated` advances only for a meaningful list
-or metadata change. Invalid quantities, ambiguous names, unknown Oracle IDs, other formats,
-and incomplete decks are rejected. This validates import completeness, not historical legality.
-Dry runs validate file structure without checking catalog foreign keys or writing anything.
-
-```bash
-python -m dc_importer resolve-name "Ertai Resurrected"
-python -m dc_importer add-alias "Source spelling" ORACLE_UUID --note "Reviewed against source"
-python -m dc_importer set-state 913883 quarantined --reason "Source list incomplete"
-```
-
-Reviewed aliases live inside the card row and survive catalog updates. Quarantined/removed
-rows retain their data and are excluded from usage queries. A valid upsert restores readiness.
-
-## Most-used cards by commander
-
-```bash
-python -m dc_importer usage COMMANDER_UUID --from 2026-08-22 --to 2026-11-20
-python -m dc_importer usage FIRST_UUID SECOND_UUID --from 2026-08-22 --to 2026-11-20
-python -m dc_importer decks COMMANDER_UUID --from 2026-08-22 --to 2026-11-20 --card-id CARD_UUID
-```
-
-`get_commander_card_usage` expands the JSON decklists in SQL and joins the card catalog.
-It counts one inclusion per main deck, returns the sample size and date interval, and supports
-exact pairs or `contains` mode for a selected commander. Land filters change displayed cards,
-not the denominator. `get_commander_decks` supplies supporting lists. Both cap pages at 200.
-
-Dates refer to the event; the upper date is exclusive. Platform, event kind, minimum entrants,
-and tournament-finish filters are available. Unknown source values do not satisfy an active
-filter. League display order is not a tournament rank. These are published-list inclusion
-percentages, not card win rates or complete tournament-field shares.
+The database checks each deck before saving it: one or two different commanders, main deck plus
+commanders exactly 100 cards, and no commander repeated in the main deck. It
+merges repeated names and sorts the list, so the same list always compares equal. MTGO league
+decks are always stored with placement `1`. `last_updated` changes only when something in the
+row actually changed; re-sending an identical deck leaves the row untouched.
 
 ## Permissions and verification
 
-RLS is enabled on both tables. Anonymous/authenticated public clients cannot write or call the
+RLS is enabled on all three tables. Anonymous/authenticated public clients cannot write or call the
 RPCs. Writes and queries run through the server-side `service_role` credential. No extra
 application login roles are created. SQL functions use the caller's privileges.
 
@@ -213,10 +335,10 @@ pytest -q
 python -m dc_importer build-sql
 ```
 
-GitHub CI supplies a disposable PostgreSQL 16 instance. It checks that exactly two tables exist,
-repeat imports, updates, batch rollback, name resolution, partner matching, usage percentages,
-and public access restrictions. Offline scraper tests cover reduced source fixtures, partner and
-league parsing, pagination, encoding, rate limits, checkpoint recovery, and idempotent repeats.
+GitHub CI supplies a disposable PostgreSQL 16 instance. It checks that exactly three tables exist,
+insert/update/unchanged decisions, per-deck errors inside a batch, league placements, partner
+and companion columns, and public access restrictions. Offline scraper tests cover reduced source fixtures, partner and
+league parsing, pagination, encoding, rate limits, resume dates, and idempotent repeats.
 Local pytest skips integration tests unless `TEST_DATABASE_URL`
 points to an empty disposable database. Tests never load fixture rows into Supabase automatically.
 

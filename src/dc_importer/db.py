@@ -7,9 +7,11 @@ import psycopg
 from dotenv import load_dotenv
 from psycopg.conninfo import conninfo_to_dict
 
+from .logs import log
+
 PROJECT_REF = "djayrdiyastspmoaqkml"
 ROOT = Path(__file__).resolve().parents[2]
-TABLE_MARKER = "mtg-decks:duel-commander:two-tables-v1"
+TABLE_MARKER = "mtg-decks:duel-commander:simple-v2"
 
 
 def settings() -> dict:
@@ -46,10 +48,10 @@ def connect() -> psycopg.Connection:
 
 
 def check_identity(conn: psycopg.Connection) -> None:
-    rows = conn.execute("""select obj_description(to_regclass('public.mtg_decks')),
+    rows = conn.execute("""select obj_description(to_regclass('public.decks')),
         obj_description(to_regclass('public.cards'))""").fetchone()
     if rows != (TABLE_MARKER, TABLE_MARKER):
-        raise ValueError("The two-table Duel Commander schema has not been installed")
+        raise ValueError("The decks/cards Duel Commander schema has not been installed")
 
 
 def migrations() -> list[Path]:
@@ -61,8 +63,10 @@ def migrate(conn: psycopg.Connection) -> list[str]:
     with conn.transaction():
         conn.execute("select pg_advisory_xact_lock(hashtextextended('dc:schema',0))")
         for path in migrations():
+            log.info("Applying %s", path.name)
             conn.execute(path.read_text(encoding="utf-8"))
         check_identity(conn)
+    log.info("Schema verified")
     return [path.name for path in migrations()]
 
 
