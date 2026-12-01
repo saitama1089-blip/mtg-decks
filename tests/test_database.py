@@ -28,7 +28,11 @@ def variant(deck, **changes):
 
 def test_decks_and_cards_contract(database, deck):
     db = database
-    assert migrate(db) == ["202611200001_simple_decks_and_cards.sql"]
+    assert migrate(db) == [
+        "202611200001_simple_decks_and_cards.sql",
+        "202612010001_commander_staples.sql",
+        "202612010002_commander_sets.sql",
+    ]
     assert db.execute(
         "select tablename from pg_tables where schemaname='public' order by tablename"
     ).fetchall() == [("bans",), ("cards",), ("decks",)]
@@ -143,3 +147,240 @@ def test_ban_periods(database):
     assert on("2025-01-31") == ["banned"]
     assert on("2025-02-01") == ["banned_as_commander"]  # The unban day is no longer banned.
     assert "Test Banned" in rpc(db, "missing_cards", {})  # Banned cards get a cards row too.
+
+
+STAPLES_COMMANDER = "Tést Staples, the Fírst"
+
+
+def staples_deck(deck, deck_id, day, cards, secondary=None, commander=STAPLES_COMMANDER):
+    main = [{"name": name, "qty": 1} for name in cards]
+    # Basic lands fill the rest; they are never counted as staples.
+    main.append({"name": "Island", "qty": (98 if secondary else 99) - len(cards)})
+    return variant(
+        deck,
+        source_deck_id=deck_id,
+        main_commander=commander,
+        secondary_commander=secondary,
+        companion=None,
+        event_date=day,
+        source_url=f"https://mtgtop8.com/event?e=9002&d={deck_id}&f=EDH",
+        cards=main,
+    )
+
+
+def staples(db, commanders, share=0.8, since=None, until=None):
+    return db.execute(
+        "select public.commander_staples(%s::text[], %s::numeric, %s::date, %s::date)",
+        [commanders, share, since, until],
+    ).fetchone()[0]
+
+
+def search(db, query, limit=20):
+    return db.execute("select public.search_commanders(%s, %s)", [query, limit]).fetchone()[0]
+
+
+def uses_index(db, where, index):
+    db.execute("set enable_seqscan = off")
+    try:
+        plan = db.execute(f"explain select 1 from public.decks d where {where}").fetchall()
+    finally:
+        db.execute("reset enable_seqscan")
+    return any(index in row[0] for row in plan)
+
+
+def test_commander_staples_and_search(database, deck):
+    db = database
+    always, four, three = "Staple Always", "Staple Four", "Staple Three"
+    rows = [
+        staples_deck(deck, 2001, "2026-01-10", [always, four, three]),
+        staples_deck(deck, 2002, "2026-02-10", [always, four, three]),
+        staples_deck(deck, 2003, "2026-03-10", [always, four, three]),
+        staples_deck(deck, 2004, "2026-04-10", [always, four]),
+        staples_deck(deck, 2005, "2026-05-10", [always]),
+        staples_deck(deck, 2006, "2026-06-10", [always, "Pair Only"], secondary="Partner Twó"),
+    ]
+    # The importer saves as service_role, which evaluates the new index expressions.
+    db.execute("set role service_role")
+    assert actions(db, rows) == ["inserted"] * 6
+
+    assert db.execute("select public.name_key('Ratonhnhaké:ton')").fetchone()[0] == (
+        "ratonhnhaketon"
+    )
+    pair_key = "partnertwo|teststaplesthefirst"
+    assert db.execute(
+        "select public.commander_group_key('Tést Staples, the Fírst', 'Partner Twó'),"
+        " public.commander_group_key('Partner Twó', 'Tést Staples, the Fírst')"
+    ).fetchone() == (pair_key, pair_key)
+
+    # Solo decks only; spelling, case and accents are ignored. 80% is inclusive.
+    solo = staples(db, ["test staples THE first"])
+    assert solo["key"] == "teststaplesthefirst"
+    assert solo["commanders"] == [STAPLES_COMMANDER]
+    assert (solo["decks"], solo["first_date"], solo["last_date"]) == (
+        5,
+        "2026-01-10",
+        "2026-05-10",
+    )
+    assert solo["cards"] == [
+        {"name": always, "decks": 5, "share": 1.0},
+        {"name": four, "decks": 4, "share": 0.8},
+    ]
+    assert [c["name"] for c in staples(db, [STAPLES_COMMANDER], share=0.6)["cards"]] == [
+        always,
+        four,
+        three,
+    ]
+
+    # The pair matches in either order and never mixes with solo decks.
+    pair = staples(db, ["PARTNER TWO", STAPLES_COMMANDER])
+    assert (pair["key"], pair["decks"]) == (pair_key, 1)
+    assert pair["commanders"] == ["Partner Twó", STAPLES_COMMANDER]
+    # Equal deck counts are ordered by name.
+    assert [c["name"] for c in pair["cards"]] == ["Pair Only", always]
+
+    # [p_since, p_until)
+    assert [c["name"] for c in staples(db, [STAPLES_COMMANDER], since="2026-03-01")["cards"]] == [
+        always
+    ]
+    early = staples(db, [STAPLES_COMMANDER], until="2026-03-01")
+    assert early["decks"] == 2 and len(early["cards"]) == 3
+
+    nobody = staples(db, ["Nobody At All"])
+    assert (nobody["decks"], nobody["cards"], nobody["commanders"]) == (0, [], None)
+
+    found = search(db, "staples")
+    assert [(g["key"], g["decks"]) for g in found] == [
+        ("teststaplesthefirst", 5),
+        (pair_key, 1),
+    ]
+    assert found[0]["commanders"] == [STAPLES_COMMANDER]
+    assert found[0]["last_date"] == "2026-05-10"
+    assert [g["key"] for g in search(db, "Twó")] == [pair_key]  # Partner names match too.
+    assert len(search(db, "staples", limit=1)) == 1
+    assert search(db, "zzz-no-such") == []
+
+    for statement, params in (
+        ("select public.search_commanders('ab')", None),
+        ("select public.search_commanders('staples', 0)", None),
+        ("select public.commander_staples(array['a','b','c'])", None),
+        (
+            "select public.commander_staples(array[%s, 'test staples the first'])",
+            [STAPLES_COMMANDER],
+        ),
+        ("select public.commander_staples(array['a'], 0)", None),
+        ("select public.commander_staples(array['a'], 0.8, '2026-02-01', '2026-01-01')", None),
+    ):
+        with pytest.raises(psycopg.Error), db.transaction():
+            db.execute(statement, params)
+    db.execute("reset role")
+
+    # The functions' lookups use the new indexes.
+    group = "public.commander_group_key(d.main_commander, d.secondary_commander) = 'x'"
+    assert uses_index(db, group, "decks_commander_group_date")
+    name = "public.name_key(d.main_commander) like '%abc%'"
+    assert uses_index(db, name, "decks_main_commander_trgm")
+    partner_name = "public.name_key(d.secondary_commander) like '%abc%'"
+    assert uses_index(db, partner_name, "decks_secondary_commander_trgm")
+
+    for role in ("anon", "authenticated"):
+        db.execute(f"set role {role}")
+        for statement in (
+            "select public.search_commanders('staples')",
+            "select public.commander_staples(array['Kefka, Court Mage'])",
+            "select public.name_key('x')",
+            "select public.commander_group_key('x', null)",
+        ):
+            with pytest.raises(psycopg.Error), db.transaction():
+                db.execute(statement)
+        db.execute("reset role")
+
+
+def set_staples(db, keys, share=0.8, since=None, until=None):
+    return db.execute(
+        "select public.staples_for_sets(%s::text[], %s::numeric, %s::date, %s::date)",
+        [keys, share, since, until],
+    ).fetchone()[0]
+
+
+def test_staples_for_commander_sets(database, deck):
+    db = database
+    shared, alpha, beta = "Set Card Shared", "Set Card Alpha", "Set Card Beta"
+    rows = [
+        staples_deck(deck, 3001, "2026-01-05", [shared, alpha], commander="Set Alpha"),
+        staples_deck(deck, 3002, "2026-02-05", [shared, alpha], commander="Set Alpha"),
+        staples_deck(deck, 3003, "2026-03-05", [shared, alpha], commander="Set Alpha"),
+        staples_deck(deck, 3004, "2026-04-05", [shared], commander="Set Alpha"),
+        staples_deck(
+            deck, 3005, "2026-05-05", [shared, beta], secondary="Set Gamma", commander="Set Beta"
+        ),
+        staples_deck(
+            deck, 3006, "2026-06-05", [shared, beta], secondary="Set Beta", commander="Set Gamma"
+        ),
+    ]
+    db.execute("set role service_role")
+    assert actions(db, rows) == ["inserted"] * 6
+
+    # Every commander set appears once, pair order ignored, most decks first.
+    listed = db.execute("select public.list_commander_sets()").fetchone()[0]
+    mine = {s["key"]: s for s in listed if s["key"] in ("setalpha", "setbeta|setgamma")}
+    assert mine["setalpha"]["decks"] == 4
+    assert mine["setalpha"]["commanders"] == ["Set Alpha"]
+    assert mine["setbeta|setgamma"]["decks"] == 2
+    assert mine["setbeta|setgamma"]["commanders"] == ["Set Beta", "Set Gamma"]
+    assert (mine["setalpha"]["first_date"], mine["setalpha"]["last_date"]) == (
+        "2026-01-05",
+        "2026-04-05",
+    )
+    counts = [s["decks"] for s in listed]
+    assert counts == sorted(counts, reverse=True)
+
+    # Pooled by deck across both sets: 6 decks.
+    pooled = set_staples(db, ["setalpha", "setbeta|setgamma"])
+    assert (pooled["decks"], pooled["first_date"], pooled["last_date"]) == (
+        6,
+        "2026-01-05",
+        "2026-06-05",
+    )
+    assert pooled["sets"] == [
+        {"key": "setalpha", "commanders": ["Set Alpha"], "decks": 4},
+        {"key": "setbeta|setgamma", "commanders": ["Set Beta", "Set Gamma"], "decks": 2},
+    ]
+    assert pooled["cards"] == [{"name": shared, "decks": 6, "share": 1.0}]
+    # Alpha is in 3 of 6 decks: 50% is inclusive; beta (2 of 6) stays out.
+    assert [c["name"] for c in set_staples(db, ["setalpha", "setbeta|setgamma"], 0.5)["cards"]] == [
+        shared,
+        alpha,
+    ]
+    assert set_staples(db, ["setalpha", "setbeta|setgamma"], since="2026-04-01")["decks"] == 3
+    assert set_staples(db, ["setalpha"], until="2026-02-01")["decks"] == 1
+
+    nothing = set_staples(db, ["no-such-set"])
+    assert (nothing["decks"], nothing["sets"], nothing["cards"]) == (0, [], [])
+
+    for statement, params in (
+        ("select public.staples_for_sets(array[]::text[])", None),
+        ("select public.staples_for_sets(%s::text[])", [[f"k{i}" for i in range(201)]]),
+        ("select public.staples_for_sets(array['setalpha'], 0)", None),
+        (
+            "select public.staples_for_sets(array['setalpha'], 0.8, '2026-02-01', '2026-01-01')",
+            None,
+        ),
+    ):
+        with pytest.raises(psycopg.Error), db.transaction():
+            db.execute(statement, params)
+    db.execute("reset role")
+
+    many = (
+        "public.commander_group_key(d.main_commander, d.secondary_commander) = any(array['a','b'])"
+    )
+    assert uses_index(db, many, "decks_commander_group_date")
+
+    for role in ("anon", "authenticated"):
+        db.execute(f"set role {role}")
+        for statement in (
+            "select public.list_commander_sets()",
+            "select public.staples_for_sets(array['setalpha'])",
+        ):
+            with pytest.raises(psycopg.Error), db.transaction():
+                db.execute(statement)
+        db.execute("reset role")
