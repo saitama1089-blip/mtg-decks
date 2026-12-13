@@ -1,3 +1,4 @@
+import re
 from pathlib import Path
 
 import pytest
@@ -47,6 +48,21 @@ def test_selected_deck_page_has_its_own_title():
     assert parsed["event"]["title"] == "Marte Duel"
     assert parsed["deck_name"] == "Jace, Multiverse Architect"
     assert parsed["rank_min"] == 2
+
+
+def test_rows_without_a_deck_name_still_list_their_decks():
+    # Some events show each deck with only art and mana symbols: no link has text.
+    html = re.sub(
+        r'(<a href="\?e=94041&amp;d=\d+&amp;f=EDH">)[^<]+(</a>)', r"\1<img/>\2", sample("single")
+    )
+    event = parse_event(html, 94041)
+    assert sorted(event.decks) == [914043, 914044, 914045, 914046]
+    assert event.selected_id == 914043
+    assert all(deck["deck_name"] is None for deck in event.decks.values())
+    assert event.decks[914044]["player_name"] == "Paolo Cagna Vallino"
+    assert event.decks[914044]["rank_min"] == 2
+    parsed = parse_deck(html, 94041, 914043)
+    assert sum(c["quantity"] for c in parsed["cards"] if c["zone"] in {"main", "commander"}) == 100
 
 
 def test_paper_store_league_keeps_tournament_placements():
