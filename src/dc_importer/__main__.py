@@ -1,5 +1,6 @@
 """Command line: set up the database (`migrate`, `build-sql`), import decks (`scrape`), fill in
-their cards (`sync-cards`), and keep the ban history (`load-bans`, `check-bans`)."""
+their cards (`sync-cards`) and first release dates (`sync-release-dates`), and keep the ban
+history (`load-bans`, `check-bans`)."""
 
 import argparse
 import json
@@ -20,6 +21,10 @@ def parser() -> argparse.ArgumentParser:
     sub.add_parser(
         "sync-cards",
         help="Look up and store every card that saved decks use but the cards table lacks",
+    )
+    sub.add_parser(
+        "sync-release-dates",
+        help="Look up the first release date of every stored card that lacks one",
     )
     bans = sub.add_parser(
         "load-bans", help="Send the reviewed ban history file to the bans table, then its cards"
@@ -103,6 +108,14 @@ def run(args: argparse.Namespace) -> dict:
         args.output.parent.mkdir(parents=True, exist_ok=True)
         args.output.write_text(build_sql(), encoding="utf-8", newline="\n")
         return {"sql_file": str(args.output)}
+    if args.command == "sync-release-dates":
+        from .client import data_client
+        from .http import PoliteHTTP
+        from .release import sync_release_dates
+
+        with data_client() as client:
+            # About one search per 20 names, two a second: room for a full backfill.
+            return sync_release_dates(PoliteHTTP({}, 5000, 3600), client)
     if args.command in {"sync-cards", "load-bans", "check-bans"}:
         from .bans import check_bans, load_bans
         from .catalog import sync_cards

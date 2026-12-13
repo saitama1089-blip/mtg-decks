@@ -23,6 +23,7 @@ from .http import BudgetReached, PoliteHTTP, SourceUnavailable, utc_now
 from .logs import duration, log
 from .models import deck_row
 from .mtgtop8 import INDEX, event_url, parse_deck, parse_event, parse_index
+from .release import sync_release_dates
 from .repository import upsert_decks
 
 # Safety caps, not quotas: a normal daily window (about 90 decks) stays far below them.
@@ -396,6 +397,13 @@ def card_step(client, report: dict):
     except (BudgetReached, SourceUnavailable, ValueError) as error:
         log.warning("Card lookup stopped: %s. Run `sync-cards` to finish it.", error)
         report["cards_error"] = str(error)
+        return cards_http
+    try:
+        report.update(sync_release_dates(cards_http, client))
+    except ValueError as error:
+        # Release dates never block an import; `sync-release-dates` finishes them later.
+        log.warning("Release dates stopped: %s. Run `sync-release-dates` to finish them.", error)
+        report["release_dates_error"] = str(error)
     return cards_http
 
 

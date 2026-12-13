@@ -1,5 +1,6 @@
 import json
 import logging
+import re
 from contextlib import contextmanager
 from datetime import date
 from pathlib import Path
@@ -19,6 +20,7 @@ SAMPLE = (Path(__file__).parent / "fixtures/mtgtop8/single.html").read_text(enco
 EVENT = ("--event-id", "94041")
 ARCHIVE = INDEX + "&meta=56"
 OCTOBER = ("--since", "2026-10-01", "--until", "2026-11-01")
+RELEASED = "2020-01-01"
 
 
 def test_full_window_honors_explicit_execution_limits():
@@ -83,6 +85,16 @@ class FakeHTTP:
         self.count()
         return None if name in self.not_on_scryfall else {"name": name}
 
+    def search(self, query, **options):
+        """Exact-name searches: every named card, first printed on one fixed day."""
+        self.count()
+        names = [name.replace('\\"', '"') for name in re.findall(r'!"((?:[^"\\]|\\.)*)"', query)]
+        return [
+            {"name": name, "released_at": RELEASED}
+            for name in names
+            if name not in self.not_on_scryfall
+        ]
+
 
 def source(listing_html, dates):
     """A FakeHTTP whose listing is `listing_html` and whose event pages use `dates`."""
@@ -118,6 +130,13 @@ class FakeDatabase:
                 named = (row["main_commander"], row["secondary_commander"], row["companion"])
                 used.update(filter(None, named))
             return sorted(used - {card["name"] for card in self.cards})
+        if function == "cards_without_release_date":
+            return sorted(card["name"] for card in self.cards if not card.get("first_released_on"))
+        if function == "set_release_dates":
+            dates = {row["name"]: row["first_released_on"] for row in arguments["p_dates"]}
+            for card in self.cards:
+                card["first_released_on"] = dates.get(card["name"], card.get("first_released_on"))
+            return {"updated": len(dates), "unchanged": 0, "missing": 0}
         if function == "upsert_cards":
             known = {card["name"] for card in self.cards}
             new = [card for card in arguments["p_cards"] if card["name"] not in known]
@@ -182,8 +201,17 @@ def test_decks_are_saved_first_then_their_missing_cards(runner):
     assert first["status"] == "success" and first["coverage_complete"]
     assert first["inserted"] == 4 and first["decks_found"] == 4
     order = [name for name, _ in database.calls]
-    assert order == ["missing_cards", "upsert_decks", "missing_cards", "upsert_cards"]
+    assert order == [
+        "missing_cards",
+        "upsert_decks",
+        "missing_cards",
+        "upsert_cards",
+        "cards_without_release_date",
+        "set_release_dates",
+    ]
     assert first["cards_missing"] == first["cards_added"] > 0
+    assert first["release_dates_added"] == first["cards_added"]
+    assert {card["first_released_on"] for card in database.cards} == {RELEASED}
     assert database.rpc("missing_cards", {}) == []
     again = run(*EVENT)
     assert again["unchanged"] == 4 and again["deck_attempts"] == 4

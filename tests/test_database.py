@@ -32,6 +32,7 @@ def test_decks_and_cards_contract(database, deck):
         "202611200001_simple_decks_and_cards.sql",
         "202612010001_commander_staples.sql",
         "202612010002_commander_sets.sql",
+        "202612120001_card_eras.sql",
     ]
     assert db.execute(
         "select tablename from pg_tables where schemaname='public' order by tablename"
@@ -380,6 +381,227 @@ def test_staples_for_commander_sets(database, deck):
         for statement in (
             "select public.list_commander_sets()",
             "select public.staples_for_sets(array['setalpha'])",
+        ):
+            with pytest.raises(psycopg.Error), db.transaction():
+                db.execute(statement)
+        db.execute("reset role")
+
+
+ERA_COMMANDER = "Era Commander"
+# One deck on the 15th of every month of 2025, and the months each card is played in.
+ERA_PLAYS = {
+    "Era Plain": range(1, 13),
+    "Era Banned": range(1, 9),  # Banned 2025-07-28; the August deck plays it anyway.
+    "Era New": [4, 5, 7, 8, 9, 10, 11, 12],  # Released 2025-04-11.
+    "Era Unbanned": [10, 11, 12],  # Banned before 2024, unbanned 2025-09-29.
+    "Era Always Banned": [1],  # Banned for the whole data period.
+    "Era Moved": [6, 7, 8, 9, 10, 11],  # Banned, then only as commander from 2025-05-26.
+    "Era Between": [1, 2, 5, 6, 7, 8, 9],  # Banned March-April and again from October.
+}
+
+
+def era_ban(card, banned_on, unbanned_on=None, ban_type="banned"):
+    return {
+        "card_name": card,
+        "ban_type": ban_type,
+        "banned_on": banned_on,
+        "unbanned_on": unbanned_on,
+        "source_url": "https://duelcommander.org/test",
+        "unban_source_url": None,
+        "notes": None,
+    }
+
+
+def eras(db, share=0.7, **pool):
+    if "keys" not in pool:
+        pool.setdefault("commanders", [ERA_COMMANDER])
+    return db.execute(
+        "select public.staples_with_eras(%s::text[], %s::text[], %s::numeric)",
+        [pool.get("commanders"), pool.get("keys"), share],
+    ).fetchone()[0]
+
+
+def by_month(db, card, **pool):
+    if "keys" not in pool:
+        pool.setdefault("commanders", [ERA_COMMANDER])
+    return db.execute(
+        "select public.card_usage_by_month(%s, %s::text[], %s::text[])",
+        [card, pool.get("commanders"), pool.get("keys")],
+    ).fetchone()[0]
+
+
+def test_card_eras(database, deck):
+    db = database
+    rows = [
+        staples_deck(
+            deck,
+            4000 + month,
+            f"2025-{month:02d}-15",
+            [card for card, months in ERA_PLAYS.items() if month in months],
+            commander=ERA_COMMANDER,
+        )
+        for month in range(1, 13)
+    ]
+    db.execute("set role service_role")
+    assert actions(db, rows) == ["inserted"] * 12
+
+    # Release dates: stored with a card, kept when a later row lacks one, filled in later.
+    plain = {"name": "Era Plain", "back_name": None, "scryfall_url": None}
+    new = {**plain, "name": "Era New", "first_released_on": "2025-04-11"}
+    assert rpc(db, "upsert_cards", {"p_cards": [{**plain, "first_released_on": "2020-01-01"}]})
+    assert rpc(db, "upsert_cards", {"p_cards": [{**new, "first_released_on": None}]})
+    waiting = rpc(db, "cards_without_release_date", {})
+    assert "Era New" in waiting and "Era Plain" not in waiting
+    saved = rpc(
+        db,
+        "set_release_dates",
+        {
+            "p_dates": [
+                {"name": "Era New", "first_released_on": "2025-04-11"},
+                {"name": "Era Plain", "first_released_on": "2020-01-01"},
+                {"name": "Not Stored", "first_released_on": "2020-01-01"},
+            ]
+        },
+    )
+    assert saved == {"updated": 1, "unchanged": 1, "missing": 1}
+    assert rpc(db, "upsert_cards", {"p_cards": [plain]})["unchanged"] == 1
+    assert db.execute(
+        "select first_released_on::text from public.cards where name = 'Era Plain'"
+    ).fetchone() == ("2020-01-01",)
+    assert "Era New" not in rpc(db, "cards_without_release_date", {})
+
+    bans = [
+        era_ban("Era Banned", "2025-07-28"),
+        era_ban("ERA ALWAYS BANNED", "2024-01-01"),  # Ban names match on name_key.
+        era_ban("Era Unbanned", "2024-01-01", "2025-09-29"),
+        era_ban("Era Moved", "2024-01-01", "2025-05-26"),
+        era_ban("Era Moved", "2025-05-26", ban_type="banned_as_commander"),
+        era_ban("Era Between", "2025-03-01", "2025-05-01"),
+        era_ban("Era Between", "2025-10-01"),
+        era_ban("Era Plain", "2025-01-01", ban_type="banned_as_companion"),
+    ]
+    assert rpc(db, "upsert_bans", {"p_bans": bans})["inserted"] == len(bans)
+
+    result = eras(db)
+    assert (result["key"], result["commanders"], result["decks"]) == (
+        "eracommander",
+        [ERA_COMMANDER],
+        12,
+    )
+    cards = {card["name"]: card for card in result["cards"]}
+    # Fair share first, then decks, then name. Era Always Banned has no legal deck.
+    assert list(cards) == [
+        "Era Plain",
+        "Era Banned",
+        "Era Between",
+        "Era Unbanned",
+        "Era New",
+        "Era Moved",
+    ]
+    # A card legal for the whole span (released earlier; companion bans don't count) is plain.
+    assert cards["Era Plain"] == {"name": "Era Plain", "decks": 12, "share": 1.0}
+    assert cards["Era Banned"] == {
+        "name": "Era Banned",
+        "decks": 8,
+        "share": 0.667,
+        "window": {"decks": 7, "with_card": 7, "share": 1.0},
+        "bans": [{"banned_on": "2025-07-28"}],
+        "eras": [{"kind": "before_ban", "until": "2025-07-28", "decks": 7, "with_card": 7}],
+    }
+    assert cards["Era New"]["released_on"] == "2025-04-11"
+    assert cards["Era New"]["window"] == {"decks": 9, "with_card": 8, "share": 0.889}
+    assert cards["Era New"]["eras"] == [
+        {"kind": "since_release", "since": "2025-04-11", "decks": 9, "with_card": 8}
+    ]
+    assert cards["Era Unbanned"]["eras"] == [
+        {"kind": "before_ban", "until": "2024-01-01", "decks": 0, "with_card": 0},
+        {"kind": "since_unban", "since": "2025-09-29", "decks": 3, "with_card": 3},
+    ]
+    assert cards["Era Moved"]["bans"] == [{"banned_on": "2024-01-01", "unbanned_on": "2025-05-26"}]
+    assert cards["Era Moved"]["window"] == {"decks": 7, "with_card": 6, "share": 0.857}
+    assert cards["Era Between"]["eras"] == [
+        {"kind": "before_ban", "until": "2025-03-01", "decks": 2, "with_card": 2},
+        {
+            "kind": "between_bans",
+            "since": "2025-05-01",
+            "until": "2025-10-01",
+            "decks": 5,
+            "with_card": 5,
+        },
+    ]
+    assert cards["Era Between"]["window"]["share"] == 1.0
+
+    # Every played card (a share just above 0): the always-banned card still has no legal deck.
+    everything = {card["name"] for card in eras(db, share=0.000001)["cards"]}
+    assert everything == set(cards)
+    # Above 0.9, only cards whose fair share clears it.
+    assert [c["name"] for c in eras(db, share=0.95)["cards"]] == list(cards)[:4]
+
+    # The same pool by set key; the date window narrows the pool and the eras with it.
+    pooled = eras(db, keys=["eracommander"])
+    assert pooled["sets"] == [{"key": "eracommander", "commanders": [ERA_COMMANDER], "decks": 12}]
+    assert pooled["cards"] == result["cards"]
+    late = db.execute(
+        "select public.staples_with_eras(array[%s], null, 0.7, '2025-08-01')", [ERA_COMMANDER]
+    ).fetchone()[0]
+    assert late["decks"] == 5 and "Era Banned" not in {c["name"] for c in late["cards"]}
+
+    nobody = eras(db, commanders=["Nobody At All"])
+    assert (nobody["decks"], nobody["cards"], nobody["commanders"]) == (0, [], None)
+
+    # Monthly usage: any spelling, by front face; every month the data covers.
+    history = by_month(db, "ERA BANNED // Back Face")
+    assert history["card"] == "Era Banned"
+    assert history["bans"] == [{"banned_on": "2025-07-28", "unbanned_on": None}]
+    assert history["released_on"] is None
+    months = {m["month"]: m for m in history["months"]}
+    assert months["2025-01-01"] == {
+        "month": "2025-01-01",
+        "imported_decks": 1,
+        "decks": 1,
+        "with_card": 1,
+    }
+    assert [months[f"2025-{m:02d}-01"]["with_card"] for m in range(1, 13)] == [1] * 8 + [0] * 4
+    assert list(months) == sorted(months)
+    # Months with decks of other commanders only, and months nothing was imported.
+    assert any(m["imported_decks"] > 0 and m["decks"] == 0 for m in history["months"])
+    assert any(m["imported_decks"] == 0 for m in history["months"])
+    stored = by_month(db, "era new", keys=["eracommander"])
+    assert (stored["card"], stored["released_on"]) == ("Era New", "2025-04-11")
+    stored_months = {m["month"]: m["with_card"] for m in stored["months"]}
+    assert [stored_months[f"2025-{m:02d}-01"] for m in range(1, 13)] == [
+        1 if m in ERA_PLAYS["Era New"] else 0 for m in range(1, 13)
+    ]
+    # A card no deck has played still gets its months, all zero.
+    unseen = by_month(db, "Never Played")
+    assert unseen["card"] == "Never Played"
+    assert sum(m["with_card"] for m in unseen["months"]) == 0
+
+    for statement, params in (
+        ("select public.staples_with_eras()", None),
+        ("select public.staples_with_eras(array['a'], array['b'])", None),
+        ("select public.staples_with_eras(array['a','b','c'])", None),
+        ("select public.staples_with_eras(null, array[]::text[])", None),
+        ("select public.staples_with_eras(array['a'], null, 0)", None),
+        (
+            "select public.staples_with_eras(array['a'], null, 0.7, '2026-02-01', '2026-01-01')",
+            None,
+        ),
+        ("select public.card_usage_by_month('', array['a'])", None),
+        ("select public.card_usage_by_month('x')", None),
+        ('select public.set_release_dates(\'[{"name": "Era New"}]\')', None),
+    ):
+        with pytest.raises(psycopg.Error), db.transaction():
+            db.execute(statement, params)
+    db.execute("reset role")
+
+    for role in ("anon", "authenticated"):
+        db.execute(f"set role {role}")
+        for statement in (
+            "select public.staples_with_eras(array['Era Commander'])",
+            "select public.card_usage_by_month('x', array['Era Commander'])",
+            "select public.cards_without_release_date()",
+            "select public.set_release_dates('[]')",
         ):
             with pytest.raises(psycopg.Error), db.transaction():
                 db.execute(statement)
