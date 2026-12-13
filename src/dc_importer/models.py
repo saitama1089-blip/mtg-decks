@@ -5,7 +5,7 @@ import unicodedata
 from collections import Counter
 from urllib.parse import urlsplit, urlunsplit
 
-ZONES = {"main", "commander", "companion", "sideboard", "maybeboard"}
+ZONES = {"main", "commander", "companion", "sideboard", "maybeboard", "attractions", "stickers"}
 
 
 def name_key(value: str) -> str:

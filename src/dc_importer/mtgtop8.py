@@ -210,11 +210,15 @@ def parse_deck(html: str, event_id: int, expected_deck_id: int | None = None) ->
     soup = BeautifulSoup(html, "html.parser")
     cards = []
     zone = None
+    # Attractions and stickers (Unfinity; banned in Duel Commander on 2024-05-27) sit outside
+    # the 100, like a sideboard.
     sections = {
         "COMMANDER": "commander",
         "SIDEBOARD": "sideboard",
         "COMPANION": "companion",
         "MAYBEBOARD": "maybeboard",
+        "ATTRACTIONS": "attractions",
+        "STICKERS": "stickers",
     }
     for node in soup.select(".O14, .deck_line"):
         text = node.get_text(" ", strip=True)

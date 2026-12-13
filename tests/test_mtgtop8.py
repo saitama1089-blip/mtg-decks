@@ -65,6 +65,24 @@ def test_rows_without_a_deck_name_still_list_their_decks():
     assert sum(c["quantity"] for c in parsed["cards"] if c["zone"] in {"main", "commander"}) == 100
 
 
+@pytest.mark.parametrize("section", ["ATTRACTIONS", "STICKERS"])
+def test_attractions_and_stickers_stay_outside_the_100(section):
+    # 2024 Unfinity lists end with these sections; their cards are not part of the deck.
+    extra = (
+        f'<div class="O14">{section}</div>'
+        '<div class="deck_line hover_tr">1 <span class="L14">Balloon Stand</span> </div>'
+        '<div class="deck_line hover_tr">2 <span class="L14">Bounce Chamber</span> </div>'
+    )
+    parsed = parse_deck(sample("single").replace("</body>", extra + "</body>"), 94041)
+    assert [c["name"] for c in parsed["cards"] if c["zone"] == section.lower()] == [
+        "Balloon Stand",
+        "Bounce Chamber",
+    ]
+    row = deck_row(parsed, event_url(94041, 914043))
+    assert sum(card["qty"] for card in row["cards"]) == 99
+    assert "Balloon Stand" not in {card["name"] for card in row["cards"]}
+
+
 def test_paper_store_league_keeps_tournament_placements():
     parsed = parse_deck(sample("single").replace("Marte Duel", "Weekly League"), 94041)
     assert parsed["event"]["event_kind"] == "tournament"
