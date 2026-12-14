@@ -397,6 +397,8 @@ ERA_PLAYS = {
     "Era Always Banned": [1],  # Banned for the whole data period.
     "Era Moved": [6, 7, 8, 9, 10, 11],  # Banned, then only as commander from 2025-05-26.
     "Era Between": [1, 2, 5, 6, 7, 8, 9],  # Banned March-April and again from October.
+    "Era Comeback": range(8, 13),  # Banned April-July; unplayed before, in every deck since.
+    "Era Late Unban": [1, 2],  # Banned from March; unbanned after the last deck.
 }
 
 
@@ -478,6 +480,8 @@ def test_card_eras(database, deck):
         era_ban("Era Moved", "2025-05-26", ban_type="banned_as_commander"),
         era_ban("Era Between", "2025-03-01", "2025-05-01"),
         era_ban("Era Between", "2025-10-01"),
+        era_ban("Era Comeback", "2025-04-01", "2025-08-01"),
+        era_ban("Era Late Unban", "2025-03-01", "2026-06-01"),
         era_ban("Era Plain", "2025-01-01", ban_type="banned_as_companion"),
     ]
     assert rpc(db, "upsert_bans", {"p_bans": bans})["inserted"] == len(bans)
@@ -494,7 +498,9 @@ def test_card_eras(database, deck):
         "Era Plain",
         "Era Banned",
         "Era Between",
+        "Era Comeback",
         "Era Unbanned",
+        "Era Late Unban",
         "Era New",
         "Era Moved",
     ]
@@ -529,13 +535,29 @@ def test_card_eras(database, deck):
             "with_card": 5,
         },
     ]
-    assert cards["Era Between"]["window"]["share"] == 1.0
+    # Only the latest legal period with decks counts: Era Between since its unban, until it was
+    # banned again; Era Comeback since its unban (unplayed before its ban, it would be in 5 of 8
+    # decks over both periods, under the line); Era Late Unban before its ban, since no deck
+    # dates after its unban.
+    assert cards["Era Between"]["window"] == {"decks": 5, "with_card": 5, "share": 1.0}
+    assert cards["Era Comeback"]["window"] == {"decks": 5, "with_card": 5, "share": 1.0}
+    assert [(e["kind"], e["decks"], e["with_card"]) for e in cards["Era Comeback"]["eras"]] == [
+        ("before_ban", 3, 0),
+        ("since_unban", 5, 5),
+    ]
+    assert cards["Era Late Unban"]["window"] == {"decks": 2, "with_card": 2, "share": 1.0}
+    assert cards["Era Late Unban"]["eras"][-1] == {
+        "kind": "since_unban",
+        "since": "2026-06-01",
+        "decks": 0,
+        "with_card": 0,
+    }
 
     # Every played card (a share just above 0): the always-banned card still has no legal deck.
     everything = {card["name"] for card in eras(db, share=0.000001)["cards"]}
     assert everything == set(cards)
     # Above 0.9, only cards whose fair share clears it.
-    assert [c["name"] for c in eras(db, share=0.95)["cards"]] == list(cards)[:4]
+    assert [c["name"] for c in eras(db, share=0.95)["cards"]] == list(cards)[:6]
 
     # The same pool by set key; the date window narrows the pool and the eras with it.
     pooled = eras(db, keys=["eracommander"])

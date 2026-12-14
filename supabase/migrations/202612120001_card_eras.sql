@@ -117,8 +117,11 @@ end $$;
 -- [p_since, p_until) when given. Returns what those two return (key and commanders for one set,
 -- sets for keys) and, for each card, name, decks and share over all the pool's decks. A card
 -- that was not legal for the pool's whole span also gets:
---   window: {decks, with_card, share}: only the pool's decks dated inside the card's legal
---     periods; share is absent when no deck falls inside (banned for the whole span).
+--   window: {decks, with_card, share}: only the pool's decks dated inside the card's latest
+--     legal period that holds any: since its last unban (until now, or until it was banned
+--     again), else since its release or before its ban. An earlier period counts only when no
+--     later one has a deck of the pool. share is absent when no deck falls inside any period
+--     (banned for the whole span).
 --   eras: [{kind, since, until, decks, with_card}], one per legal period, oldest first; kind is
 --     before_ban, between_bans, since_unban or since_release; an absent since/until is open.
 --   bans: [{banned_on, unbanned_on}] (banned in the 99); released_on when after the first deck.
@@ -236,9 +239,12 @@ begin
       left join period_decks pd using (id)
       left join period_cards pc using (id)
     ),
+    -- The latest period with decks of the pool (periods never overlap, so the latest start is
+    -- the latest period); when none has a deck, the latest period, with no decks.
     windows as (
-      select name, sum(decks)::int as decks, sum(with_card)::int as with_card
-      from eras group by name
+      select distinct on (name) name, decks, with_card
+      from eras
+      order by name, decks > 0 desc, since desc nulls last
     ),
     scored as (
       select c.name, c.decks, a.name is not null as affected,
