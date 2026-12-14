@@ -19,9 +19,18 @@ def letters_key(value: str) -> str:
     return "".join(character for character in value if character.isalnum())
 
 
+# Arena's rebalanced Alchemy cards ("A-Orcish Bowmasters") were never legal in Duel Commander,
+# and Arena has since retired them: a list that names one (an old Arena export) plays the
+# original card.
+ALCHEMY_PREFIX = re.compile(r"^A-(?=\S)")
+
+
 def card_name(source_name: str) -> str:
-    """The `cards.name` a deck refers to: the front face. "Fire / Ice" is "Fire"."""
-    return re.split(r"\s*/+\s*", source_name.strip())[0]
+    """The `cards.name` a deck refers to: the front face, under its paper name.
+
+    "Fire / Ice" is "Fire"; "A-Orcish Bowmasters" is "Orcish Bowmasters".
+    """
+    return ALCHEMY_PREFIX.sub("", re.split(r"\s*/+\s*", source_name.strip())[0])
 
 
 def check_deck(parsed: dict) -> dict:
