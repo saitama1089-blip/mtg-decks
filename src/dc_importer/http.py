@@ -205,9 +205,12 @@ class PoliteHTTP:
         )
         return json.loads(body.decode(charset))
 
-    def search(self, query: str) -> list[dict]:
-        """Every card matching a Scryfall search, following its pages (175 cards each)."""
-        url = "https://api.scryfall.com/cards/search?" + urlencode({"q": query})
+    def search(self, query: str, **options: str) -> list[dict]:
+        """Every card matching a Scryfall search, following its pages (175 cards each).
+
+        `options` are Scryfall's other search parameters, such as unique, order and dir.
+        """
+        url = "https://api.scryfall.com/cards/search?" + urlencode({"q": query, **options})
         cards = []
         while url:
             try:

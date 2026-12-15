@@ -38,6 +38,22 @@ def test_name_key_and_front_face_names():
     assert card_name("Demonic Tutor") == "Demonic Tutor"
 
 
+def test_alchemy_names_count_as_the_original_card(parsed):
+    assert card_name("A-Orcish Bowmasters") == "Orcish Bowmasters"
+    assert card_name("A-Alrund, God of the Cosmos // Hakka, Whispering Raven") == (
+        "Alrund, God of the Cosmos"
+    )
+    parsed["cards"][0]["name"] = "A-Lier, Disciple of the Drowned"
+    parsed["cards"][3]["name"] = "A-Fire // Ice"
+    row = deck_row(parsed, URL)
+    assert row["main_commander"] == "Lier, Disciple of the Drowned"
+    assert row["cards"] == [{"name": "Fire", "qty": 7}, {"name": "Island", "qty": 91}]
+    # The original card and its Alchemy name are the same card for the deck rules.
+    parsed["cards"][2]["name"] = "Lier, Disciple of the Drowned"
+    with pytest.raises(ValueError, match="commander cannot also be in the main list"):
+        check_deck(parsed)
+
+
 def test_deck_row_maps_columns_and_merges_the_main_list(parsed):
     row = deck_row(parsed, URL)
     assert row["main_commander"] == "Bruse Tarl" and row["secondary_commander"] == "Thrasios"

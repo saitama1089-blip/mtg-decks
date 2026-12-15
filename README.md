@@ -5,12 +5,16 @@ Three Supabase tables, kept deliberately simple:
 | Table | One row per | Columns |
 | --- | --- | --- |
 | `decks` | MTGTop8 deck | id, source, source_deck_id, main_commander, secondary_commander, companion, pilot, cards (JSON), format, source_url, event_name, event_date, player_count, placement, platform, event_kind, created_at, last_updated |
-| `cards` | Card | name (front face), back_name, scryfall_url, created_at, last_updated |
+| `cards` | Card | name (front face), back_name, scryfall_url, first_released_on, created_at, last_updated |
 | `bans` | Ban period | id, format, card_name, ban_type (`banned`, `banned_as_commander`, or `banned_as_companion`), banned_on, unbanned_on, source_url, unban_source_url, notes, created_at, last_updated |
 
 Project: `djayrdiyastspmoaqkml`. Source scope: **MTGTop8 Duel Commander only**.
 A corrected deck updates its existing row; history is not kept. More card data can be added to
 `cards` later as the main project needs it.
+
+`first_released_on` is the release date of the card's first non-digital printing on Scryfall:
+the day it became legal in Duel Commander. With `bans`, it tells which decks could have run a
+card, so shares count only those (see `staples_with_eras` below).
 
 **Deployment:** this schema replaced the earlier `mtg_decks`/`cards` tables on November 20, 2026
 (their data and functions were backed up locally to `data/backup-20261120-old-schema/`).
@@ -293,6 +297,19 @@ From 2025-11-24 the file follows duelcommander.org, the list Magic Online and Sc
 Duel Commander committee split in late 2025 and mtgdc.info published a different list from that
 date. See [the research notes](supabase/seed/duel_commander_bans_sources.md).
 
+## First release dates
+
+After storing new cards, every import looks up their first release dates on Scryfall: one
+search finds the first printings of about 20 cards (`(!"A" or !"B") not:reprint`, oldest first),
+so new cards cost almost nothing. A card first printed digitally gets its earliest non-digital
+printing instead; a name only the fuzzy lookup knows (stored under a deck's spelling) is searched
+under Scryfall's spelling. Dates are saved every 250 cards, so a run that stops keeps its work. To
+fill in every stored card that has no date yet (the one-off backfill after the column was added):
+
+```powershell
+.\.venv\Scripts\python.exe .\import_mtgtop8.py sync-release-dates
+```
+
 ## Inserts and updates
 
 All reads and writes go through RPC functions; the importer never writes to a table directly.
@@ -301,10 +318,32 @@ All reads and writes go through RPC functions; the importer never writes to a ta
 | --- | --- |
 | `upsert_decks(p_decks)` | Saves 1-100 decks in one call and returns each deck's action: `inserted`, `updated`, `unchanged`, or `error` with the reason. One bad deck does not block the others. |
 | `upsert_deck(p_deck)` | The same for a single deck. |
-| `upsert_cards(p_cards)` | Inserts new cards; updates one only if its back name or Scryfall page changed. |
+| `upsert_cards(p_cards)` | Inserts new cards; updates one only if its back name, Scryfall page or first release date changed. A row without `first_released_on` keeps the stored date. |
+| `cards_without_release_date(p_limit)` | Stored cards whose first release date has not been looked up yet. |
+| `set_release_dates(p_dates)` | Saves `[{name, first_released_on}]`; names not in `cards` are counted as missing and ignored. |
 | `missing_cards()` | Every card name used by a deck or a ban that is not in `cards` yet. |
 | `upsert_bans(p_bans)` | Saves ban periods; returns each one's action. Overlapping periods of the same card and ban type are rejected. |
 | `bans_on(p_date)` | Every ban in effect on a date. |
+| `search_commanders(p_query, p_limit)` | Commander sets (one commander, or a partner pair) whose names contain `p_query`, ignoring case, accents and punctuation. At least 3 letters or digits are required. Results are ordered by deck count, at most `p_limit` (1-50, default 20). |
+| `commander_staples(p_commanders, p_min_share, p_since, p_until)` | Cards in at least `p_min_share` (default 0.80) of the decks whose commanders are exactly `p_commanders` (one name, or a pair in any order). An optional date window is `[p_since, p_until)`. Basic lands are left out. Returns the deck count, date range, and each card's deck count and share. |
+| `list_commander_sets()` | Every commander set (one commander, or a partner pair) with its key, display names, deck count and date range, most decks first. The database has no color data, so a client uses this to pick the sets of one color identity itself. |
+| `staples_for_sets(p_keys, p_min_share, p_since, p_until)` | Like `commander_staples`, pooled by deck across 1-200 commander sets (keys from `list_commander_sets`). Also returns each set's deck count. BrawlAudit uses it for its color-identity staples, e.g. all Naya decks. |
+| `staples_with_eras(p_commanders, p_keys, p_min_share, p_since, p_until)` | `commander_staples` (pass `p_commanders`) or `staples_for_sets` (pass `p_keys`) with fair shares. A card that was not legal for the pool's whole span (banned in the 99 for part of it, or released after its first deck) also gets `window` (only the decks dated inside its latest legal period that has any: since its last unban, until now or the next ban; decks, with_card, share), `eras` (each legal period: before_ban, between_bans, since_unban or since_release, with its decks), `bans` and `released_on`. Staples are chosen by the fair share. |
+| `card_usage_by_month(p_card, p_commanders, p_keys)` | One card's decks by month in a pool, for every month the data covers: `imported_decks` (all decks that month; 0 = not imported), `decks` (the pool's) and `with_card`, plus the card's bans and first release date. The card may be spelled any way; decks match on its front face. |
+
+Read API for other apps (BrawlAudit). Both functions are read-only, and like every function here
+they can be called only with a secret key. Example call:
+`POST /rest/v1/rpc/commander_staples` with
+`{"p_commanders": ["Kefka, Court Mage"], "p_min_share": 0.8}`. Commander matching uses
+`name_key` (lowercase, `unaccent`, letters and digits only) and `commander_group_key` (one key per
+commander set, pair order ignored). Three indexes serve them:
+
+- `decks_commander_group_date`, on the commander-set key plus `event_date`.
+- `decks_main_commander_trgm` and `decks_secondary_commander_trgm`, trigram GIN indexes on the
+  name keys, for "contains" search.
+
+The migration installs the `unaccent` and `pg_trgm` extensions in the `extensions` schema. If
+`unaccent`'s dictionary ever changes, `REINDEX` those three indexes.
 
 ```python
 card = {"name": "Fire", "back_name": "Ice", "scryfall_url": "https://scryfall.com/card/..."}

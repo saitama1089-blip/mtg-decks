@@ -160,8 +160,6 @@ def parse_event(html: str, expected_event_id: int) -> EventPage:
     decks = {}
     selected_id = None
     for link in soup.select("a[href]"):
-        if not link.get_text(strip=True):
-            continue
         try:
             _, query = source_link(link["href"], event_url(expected_event_id))
         except ParseError:
@@ -174,6 +172,12 @@ def parse_event(html: str, expected_event_id: int) -> EventPage:
         if row is None:
             continue
         identity = int(query["d"][0])
+        # A row links its deck twice: art, then name. Some rows have no name, only mana
+        # symbols, so a deck may have no text link at all; a named link supplies the name.
+        name = link.get_text(" ", strip=True) or None
+        if identity in decks:
+            decks[identity]["deck_name"] = decks[identity]["deck_name"] or name
+            continue
         rank_node = row.select_one(".S14")
         player = row.select_one("a.player")
         label = rank_node.get_text(" ", strip=True) if rank_node else None
@@ -181,7 +185,7 @@ def parse_event(html: str, expected_event_id: int) -> EventPage:
         reliable_rank = kind == "tournament" and rank and int(rank[2] or rank[1]) >= int(rank[1])
         decks[identity] = {
             "source_deck_id": identity,
-            "deck_name": link.get_text(" ", strip=True),
+            "deck_name": name,
             "player_name": player.get_text(" ", strip=True) if player else None,
             "placement_text": label,
             "rank_min": int(rank[1]) if reliable_rank else None,
@@ -206,11 +210,15 @@ def parse_deck(html: str, event_id: int, expected_deck_id: int | None = None) ->
     soup = BeautifulSoup(html, "html.parser")
     cards = []
     zone = None
+    # Attractions and stickers (Unfinity; banned in Duel Commander on 2024-05-27) sit outside
+    # the 100, like a sideboard.
     sections = {
         "COMMANDER": "commander",
         "SIDEBOARD": "sideboard",
         "COMPANION": "companion",
         "MAYBEBOARD": "maybeboard",
+        "ATTRACTIONS": "attractions",
+        "STICKERS": "stickers",
     }
     for node in soup.select(".O14, .deck_line"):
         text = node.get_text(" ", strip=True)
