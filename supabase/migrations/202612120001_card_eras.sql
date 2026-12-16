@@ -128,12 +128,21 @@ end $$;
 -- A card is a staple when its fair share reaches p_min_share: with_card >= p_min_share × the
 -- window's decks when it has a window, else decks >= p_min_share × the pool's decks. Cards are
 -- ordered by fair share, then decks, then name. Basic lands are left out.
+-- p_cards (at most 500 names, any spelling: decks match on the front face, ignoring case,
+-- accents and punctuation) are returned whatever their share, when the pool has decks: a listed
+-- card no deck of the pool plays comes back with decks 0 and, like the others, its window, eras,
+-- bans and released_on, so a client can tell "0 of the 1 deck since its release" from "0 of all
+-- decks".
+-- Release dates come from `cards`, so a card no deck has ever played has none.
+-- The first version had no p_cards; drop it once, or calls would be ambiguous.
+drop function if exists public.staples_with_eras(text[], text[], numeric, date, date);
 create or replace function public.staples_with_eras(
   p_commanders text[] default null,
   p_keys text[] default null,
   p_min_share numeric default 0.70,
   p_since date default null,
-  p_until date default null)
+  p_until date default null,
+  p_cards text[] default null)
 returns jsonb
 language plpgsql stable set search_path = '' as $$
 declare
@@ -144,6 +153,11 @@ begin
   end if;
   if p_since is not null and p_until is not null and p_until <= p_since then
     raise exception 'p_until must be after p_since';
+  end if;
+  if cardinality(p_cards) > 500
+     or exists (select from unnest(p_cards) c
+                where c is null or btrim(c) = '' or length(c) > 300) then
+    raise exception 'p_cards must hold at most 500 card names, none blank';
   end if;
   return (
     with matched as materialized (
@@ -165,8 +179,42 @@ begin
       from matched m, jsonb_array_elements(m.cards) x
       where x->>'name' !~* '^(snow-covered )?(plains|island|swamp|mountain|forest|wastes)$'
     ),
-    counted as (
+    played_counts as (
       select name, count(*)::int as decks, public.name_key(name) as k from played group by 1
+    ),
+    -- The listed cards by front face, keyed like the decks' names; basic lands left out, and
+    -- all of them when the pool has no decks.
+    listed as materialized (
+      select distinct on (l.k) l.name, l.k
+      from (select btrim(split_part(n, '/', 1)) as name,
+                   public.name_key(btrim(split_part(n, '/', 1))) as k
+            from unnest(coalesce(p_cards, '{}'::text[])) n) l
+      where l.k <> '' and (select n from total) > 0
+        and l.name !~* '^(snow-covered )?(plains|island|swamp|mountain|forest|wastes)$'
+      order by l.k, l.name
+    ),
+    -- Listed cards no deck of the pool plays, with the spelling `cards` stores, when exact.
+    unplayed as materialized (
+      select l.name, l.k, (select c.name from public.cards c where c.name = l.name) as stored
+      from listed l
+      where not exists (select from played_counts p where p.k = l.k)
+    ),
+    -- Stored spellings that differ from the list's (accents, punctuation): one pass over
+    -- `cards`, made only when some unplayed name has no exact match.
+    respelled as (
+      select c.k, min(c.name) as name
+      from (select c.name, public.name_key(c.name) as k from public.cards c
+            where exists (select from unplayed u where u.stored is null)) c
+      where c.k in (select u.k from unplayed u where u.stored is null)
+      group by c.k
+    ),
+    -- Every played card, and each unplayed listed one with no decks: under its stored spelling
+    -- (so its release date is found), else as listed.
+    counted as (
+      select name, decks, k from played_counts
+      union all
+      select coalesce(u.stored, r.name, u.name), 0, u.k
+      from unplayed u left join respelled r using (k)
     ),
     ban_rows as (
       select c.name, b.banned_on, b.unbanned_on
@@ -257,7 +305,8 @@ begin
       cross join total t
       left join affected a using (name)
       left join windows w using (name)
-      where case
+      where c.k in (select k from listed)
+         or case
               when a.name is null then c.decks >= p_min_share * t.n
               else w.decks > 0 and w.with_card >= p_min_share * w.decks
             end
@@ -407,7 +456,7 @@ end $$;
 -- default, so revoke that explicitly. upsert_cards keeps the grants 202611200001 gave it.
 revoke execute on function public.cards_without_release_date(integer),
   public.set_release_dates(jsonb), public.pool_keys(text[], text[]),
-  public.staples_with_eras(text[], text[], numeric, date, date),
+  public.staples_with_eras(text[], text[], numeric, date, date, text[]),
   public.card_usage_by_month(text, text[], text[]) from public;
 do $$
 declare r text;
@@ -416,14 +465,14 @@ begin
     if exists (select from pg_roles where rolname = r) then
       execute format('revoke execute on function public.cards_without_release_date(integer),
         public.set_release_dates(jsonb), public.pool_keys(text[], text[]),
-        public.staples_with_eras(text[], text[], numeric, date, date),
+        public.staples_with_eras(text[], text[], numeric, date, date, text[]),
         public.card_usage_by_month(text, text[], text[]) from %I', r);
     end if;
   end loop;
   if exists (select from pg_roles where rolname = 'service_role') then
     grant execute on function public.cards_without_release_date(integer),
       public.set_release_dates(jsonb), public.pool_keys(text[], text[]),
-      public.staples_with_eras(text[], text[], numeric, date, date),
+      public.staples_with_eras(text[], text[], numeric, date, date, text[]),
       public.card_usage_by_month(text, text[], text[]) to service_role;
   end if;
 end $$;

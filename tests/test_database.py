@@ -508,8 +508,15 @@ def test_card_eras(database, deck):
         era_ban("Era Comeback", "2025-04-01", "2025-08-01"),
         era_ban("Era Late Unban", "2025-03-01", "2026-06-01"),
         era_ban("Era Plain", "2025-01-01", ban_type="banned_as_companion"),
+        era_ban("Era Unplayed Banned", "2025-07-28"),  # No deck plays it, nor is it stored.
     ]
     assert rpc(db, "upsert_bans", {"p_bans": bans})["inserted"] == len(bans)
+    # Stored, released during 2025, and played by no deck.
+    unplayed = [
+        {**plain, "name": "Era Unplayed New", "first_released_on": "2025-10-05"},
+        {**plain, "name": "Era Respelled", "first_released_on": "2025-06-20"},
+    ]
+    assert rpc(db, "upsert_cards", {"p_cards": unplayed})["inserted"] == 2
 
     result = eras(db)
     assert (result["key"], result["commanders"], result["decks"]) == (
@@ -596,6 +603,51 @@ def test_card_eras(database, deck):
     nobody = eras(db, commanders=["Nobody At All"])
     assert (nobody["decks"], nobody["cards"], nobody["commanders"]) == (0, [], None)
 
+    # Listed cards (p_cards) come back whatever their share. One no deck plays gets its window
+    # with no decks: 0 of the 3 decks since its October release, not 0 of all 12.
+    def listed(names, share=1.0, commander=ERA_COMMANDER):
+        return db.execute(
+            "select public.staples_with_eras(array[%s], null, %s::numeric, p_cards => %s::text[])",
+            [commander, share, names],
+        ).fetchone()[0]
+
+    names = [
+        "Era Unplayed New // Back Face",  # By front face.
+        "era-respelled",  # Stored as "Era Respelled".
+        "Era Unplayed Banned",
+        "Era Never Stored",
+        "Island",  # Basic lands are left out, as everywhere.
+        "Era New",  # Played: 8 of the 9 decks since its release, under the 100% line.
+    ]
+    answer = listed(names)
+    got = {card["name"]: card for card in answer["cards"]}
+    assert got["Era Unplayed New"] == {
+        "name": "Era Unplayed New",
+        "decks": 0,
+        "share": 0,
+        "window": {"decks": 3, "with_card": 0, "share": 0},
+        "eras": [{"kind": "since_release", "since": "2025-10-05", "decks": 3, "with_card": 0}],
+        "released_on": "2025-10-05",
+    }
+    assert got["Era Respelled"]["window"] == {"decks": 6, "with_card": 0, "share": 0}
+    assert got["Era Respelled"]["released_on"] == "2025-06-20"
+    # Banned from July 28: only the 7 decks before its ban count.
+    assert got["Era Unplayed Banned"]["window"] == {"decks": 7, "with_card": 0, "share": 0}
+    assert got["Era Unplayed Banned"]["bans"] == [{"banned_on": "2025-07-28"}]
+    # Unknown to `cards` and never banned: no window, so over all 12 decks.
+    assert got["Era Never Stored"] == {"name": "Era Never Stored", "decks": 0, "share": 0}
+    assert "Island" not in got
+    assert got["Era New"]["window"] == {"decks": 9, "with_card": 8, "share": 0.889}
+    # Unlisted cards still follow the line: Era Moved (6 of 7 since its unban) stays out.
+    assert "Era Moved" not in got and "Era Moved" in cards
+    returned = {"Era Unplayed New", "Era Respelled", "Era Unplayed Banned", "Era Never Stored"}
+    assert [c["name"] for c in answer["cards"] if c["name"] not in returned | {"Era New"}] == [
+        c["name"] for c in eras(db, share=1.0)["cards"]
+    ]
+    # A pool with no decks has nothing to compare the list with.
+    empty = listed(["Era Unplayed New"], commander="Nobody At All")
+    assert (empty["decks"], empty["cards"]) == (0, [])
+
     # Monthly usage: any spelling, by front face; every month the data covers.
     history = by_month(db, "ERA BANNED // Back Face")
     assert history["card"] == "Era Banned"
@@ -633,6 +685,12 @@ def test_card_eras(database, deck):
         (
             "select public.staples_with_eras(array['a'], null, 0.7, '2026-02-01', '2026-01-01')",
             None,
+        ),
+        ("select public.staples_with_eras(array['a'], p_cards => array[''])", None),
+        ("select public.staples_with_eras(array['a'], p_cards => array[null]::text[])", None),
+        (
+            "select public.staples_with_eras(array['a'], p_cards => %s::text[])",
+            [[f"Card {i}" for i in range(501)]],
         ),
         ("select public.card_usage_by_month('', array['a'])", None),
         ("select public.card_usage_by_month('x')", None),
