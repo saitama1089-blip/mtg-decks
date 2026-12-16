@@ -2,7 +2,7 @@ import json
 import logging
 import re
 from contextlib import contextmanager
-from datetime import date
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from unittest.mock import Mock
 from urllib.parse import parse_qs, urlparse
@@ -14,7 +14,7 @@ from dc_importer.__main__ import parser
 from dc_importer.catalog import sync_cards
 from dc_importer.http import BudgetReached, Page
 from dc_importer.mtgtop8 import INDEX
-from dc_importer.scraper import apply_limits, discover, scrape
+from dc_importer.scraper import CARD_SYNC_DAYS, apply_limits, discover, scrape
 
 SAMPLE = (Path(__file__).parent / "fixtures/mtgtop8/single.html").read_text(encoding="utf-8")
 EVENT = ("--event-id", "94041")
@@ -209,6 +209,11 @@ def test_decks_are_saved_first_then_their_missing_cards(runner):
         "cards_without_release_date",
         "set_release_dates",
     ]
+    # The card step asks only about decks saved or changed in the last CARD_SYNC_DAYS days.
+    asked = [arguments for name, arguments in database.calls if name == "missing_cards"][-1]
+    since = datetime.fromisoformat(asked["p_updated_since"])
+    expected = datetime.now(UTC) - timedelta(days=CARD_SYNC_DAYS)
+    assert abs(since - expected) < timedelta(minutes=5)
     assert first["cards_missing"] == first["cards_added"] > 0
     assert first["release_dates_added"] == first["cards_added"]
     assert {card["first_released_on"] for card in database.cards} == {RELEASED}

@@ -226,10 +226,12 @@ every run reads the live source.
 
 The worker reads server-rendered HTML, honors the source's robots directives, and spaces
 MTGTop8 requests at least five seconds apart. Decks are saved first, without waiting for their
-cards. Then `missing_cards` lists every name the decks use that `cards` lacks; those are looked
-up with Scryfall's collection API (75 names per request) and stored in one `upsert_cards` call.
-Names Scryfall does not know are reported and stay listed by `missing_cards`; their decks are
-still saved. If a run stops before its card step, run it on its own at any time:
+cards. Then `missing_cards` lists every name that `cards` lacks among the decks saved or changed
+in the last three days (`CARD_SYNC_DAYS`) and the bans; those are looked up with Scryfall's
+collection API (75 names per request) and stored in one `upsert_cards` call. Names Scryfall does
+not know are reported and stay listed by `missing_cards`; their decks are still saved. A run
+whose card step fails is caught up by the next days' runs. To check every deck instead, or if a
+run stopped before its card step more than three days ago, run it on its own at any time:
 
 ```powershell
 .\.venv\Scripts\python.exe .\import_mtgtop8.py sync-cards
@@ -321,7 +323,7 @@ All reads and writes go through RPC functions; the importer never writes to a ta
 | `upsert_cards(p_cards)` | Inserts new cards; updates one only if its back name, Scryfall page or first release date changed. A row without `first_released_on` keeps the stored date. |
 | `cards_without_release_date(p_limit)` | Stored cards whose first release date has not been looked up yet. |
 | `set_release_dates(p_dates)` | Saves `[{name, first_released_on}]`; names not in `cards` are counted as missing and ignored. |
-| `missing_cards()` | Every card name used by a deck or a ban that is not in `cards` yet. |
+| `missing_cards(p_updated_since)` | Every card name used by a deck or a ban that is not in `cards` yet. With `p_updated_since` (a timestamp), only decks saved or changed since then are read, through `decks_last_updated`; bans always are. Without it, every deck is read, which takes several seconds and can pass the API's statement timeout on a cold database. |
 | `upsert_bans(p_bans)` | Saves ban periods; returns each one's action. Overlapping periods of the same card and ban type are rejected. |
 | `bans_on(p_date)` | Every ban in effect on a date. |
 | `search_commanders(p_query, p_limit)` | Commander sets (one commander, or a partner pair) whose names contain `p_query`, ignoring case, accents and punctuation. At least 3 letters or digits are required. Results are ordered by deck count, at most `p_limit` (1-50, default 20). |
@@ -338,7 +340,9 @@ they can be called only with a secret key. Example call:
 `name_key` (lowercase, `unaccent`, letters and digits only) and `commander_group_key` (one key per
 commander set, pair order ignored). Three indexes serve them:
 
-- `decks_commander_group_date`, on the commander-set key plus `event_date`.
+- `decks_commander_group_covering`, on the commander-set key plus `event_date`, with the two
+  commander names included so `list_commander_sets` reads only the index (an index-only scan).
+  It replaced `decks_commander_group_date`, which had no names.
 - `decks_main_commander_trgm` and `decks_secondary_commander_trgm`, trigram GIN indexes on the
   name keys, for "contains" search.
 

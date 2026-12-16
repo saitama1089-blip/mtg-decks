@@ -1,5 +1,6 @@
 import json
 from copy import deepcopy
+from datetime import timedelta
 
 import psycopg
 import pytest
@@ -80,6 +81,14 @@ def test_decks_and_cards_contract(database, deck):
     assert "commander" in results[4]["error"]
     # Decks are saved before their cards; missing_cards lists what still needs storing.
     assert "Not A Card" in rpc(db, "missing_cards", {})
+    # With p_updated_since (an ISO string, as the importer sends it), only decks saved or changed
+    # since then: the deck saved at that moment counts, a later moment leaves it out.
+    saved_at = db.execute("select last_updated from public.decks where source_deck_id=1005")
+    saved_at = saved_at.fetchone()[0]
+    since = {"p_updated_since": saved_at.isoformat()}
+    assert "Not A Card" in rpc(db, "missing_cards", since)
+    later = {"p_updated_since": (saved_at + timedelta(microseconds=1)).isoformat()}
+    assert "Not A Card" not in rpc(db, "missing_cards", later)
     assert rpc(db, "upsert_cards", {"p_cards": [{"name": "Not A Card"}]})["inserted"] == 1
     assert "Not A Card" not in rpc(db, "missing_cards", {})
     placement = db.execute("select placement from public.decks where source_deck_id=1002")
@@ -148,6 +157,9 @@ def test_ban_periods(database):
     assert on("2025-01-31") == ["banned"]
     assert on("2025-02-01") == ["banned_as_commander"]  # The unban day is no longer banned.
     assert "Test Banned" in rpc(db, "missing_cards", {})  # Banned cards get a cards row too.
+    # Bans are always read, however recent the decks asked about.
+    future = {"p_updated_since": "2999-01-01T00:00:00+00:00"}
+    assert "Test Banned" in rpc(db, "missing_cards", future)
 
 
 STAPLES_COMMANDER = "Tést Staples, the Fírst"
@@ -277,7 +289,7 @@ def test_commander_staples_and_search(database, deck):
 
     # The functions' lookups use the new indexes.
     group = "public.commander_group_key(d.main_commander, d.secondary_commander) = 'x'"
-    assert uses_index(db, group, "decks_commander_group_date")
+    assert uses_index(db, group, "decks_commander_group_covering")
     name = "public.name_key(d.main_commander) like '%abc%'"
     assert uses_index(db, name, "decks_main_commander_trgm")
     partner_name = "public.name_key(d.secondary_commander) like '%abc%'"
@@ -374,7 +386,19 @@ def test_staples_for_commander_sets(database, deck):
     many = (
         "public.commander_group_key(d.main_commander, d.secondary_commander) = any(array['a','b'])"
     )
-    assert uses_index(db, many, "decks_commander_group_date")
+    assert uses_index(db, many, "decks_commander_group_covering")
+    # list_commander_sets needs no deck row: everything it reads is in the covering index.
+    body = db.execute(
+        "select prosrc from pg_proc where oid = 'public.list_commander_sets()'::regprocedure"
+    )
+    db.execute("set enable_seqscan = off")
+    try:
+        plan = "\n".join(row[0] for row in db.execute(f"explain {body.fetchone()[0]}").fetchall())
+    finally:
+        db.execute("reset enable_seqscan")
+    assert "Index Only Scan using decks_commander_group_covering" in plan
+    # The importer's missing_cards(p_updated_since) reads only the recent decks.
+    assert uses_index(db, "d.last_updated >= now() - interval '7 days'", "decks_last_updated")
 
     for role in ("anon", "authenticated"):
         db.execute(f"set role {role}")

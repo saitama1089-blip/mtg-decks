@@ -5,7 +5,8 @@
 
 -- Every commander set (one commander, or a partner pair in either order) with its deck count,
 -- most decks first. Each item: key (commander_group_key), commanders (display names from the
--- most recent deck, sorted), decks, first_date, last_date.
+-- most recent deck, sorted), decks, first_date, last_date. Served by
+-- decks_commander_group_covering as an index-only scan: it needs no deck row.
 create or replace function public.list_commander_sets()
 returns jsonb
 language sql stable set search_path = '' as $$
@@ -54,7 +55,7 @@ begin
       select public.commander_group_key(d.main_commander, d.secondary_commander) as key,
              d.main_commander, d.secondary_commander, d.event_date, d.cards
       from public.decks d
-      -- Served by decks_commander_group_date.
+      -- Served by decks_commander_group_covering.
       where public.commander_group_key(d.main_commander, d.secondary_commander) = any(p_keys)
         and (p_since is null or d.event_date >= p_since)
         and (p_until is null or d.event_date < p_until)

@@ -1,12 +1,17 @@
 """After decks are saved: find card names missing from `cards`, look them up, and store them."""
 
+from datetime import datetime
+
 from .client import rpc
 from .logs import log
 from .models import letters_key, scryfall_card
 
 
-def sync_cards(http, client) -> dict:
+def sync_cards(http, client, updated_since: datetime | None = None) -> dict:
     """Store every card that decks or bans use but `cards` lacks. Returns what happened.
+
+    With `updated_since`, only decks saved or changed since then are checked (bans always are),
+    which keeps the importer's call cheap; without it, every deck is (`sync-cards`).
 
     Names are front faces, so "Demonic Tutor" is looked up as itself and can never be stored as
     the back of "Emeritus of Woe // Demonic Tutor": Scryfall's answer must have that front name.
@@ -15,7 +20,11 @@ def sync_cards(http, client) -> dict:
     the same letters and digits (so "With Great Power..." matches "With Great Power . . ." but a
     different card never does), and it is stored under the deck's spelling so the deck matches.
     """
-    missing = rpc(client, "missing_cards", {})
+    arguments = {"p_updated_since": updated_since.isoformat()} if updated_since else {}
+    scope = (
+        f"bans or decks saved since {updated_since:%Y-%m-%d}" if updated_since else "decks or bans"
+    )
+    missing = rpc(client, "missing_cards", arguments)
     if not isinstance(missing, list):
         raise ValueError("Supabase returned an invalid missing_cards response")
     result = {
@@ -25,9 +34,9 @@ def sync_cards(http, client) -> dict:
         "cards_not_found": [],
     }
     if not missing:
-        log.info("Cards: every card used by decks and bans is already stored")
+        log.info("Cards: every card used by %s is already stored", scope)
         return result
-    log.info("Cards: %d names used by decks or bans are not in the cards table yet", len(missing))
+    log.info("Cards: %d names used by %s are not in the cards table yet", len(missing), scope)
     wanted = set(missing)
     found = {}
     for offset in range(0, len(missing), 75):

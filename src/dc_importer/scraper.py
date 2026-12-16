@@ -11,7 +11,7 @@ import time
 from collections import Counter
 from collections.abc import Callable
 from contextlib import nullcontext
-from datetime import date, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -43,6 +43,10 @@ WINDOW_LIMITS = {
 }
 PROGRESS_EVERY = 25  # decks between progress summaries
 DECK_BATCH = 100  # decks per upsert_decks call (the RPC accepts at most 100)
+# The card step checks the decks saved or changed in these last days, not every deck (that can
+# pass the API's statement timeout). A daily run whose card step failed is caught up by the
+# next two; `sync-cards` checks every deck.
+CARD_SYNC_DAYS = 3
 
 
 def apply_limits(args):
@@ -392,8 +396,9 @@ def finish_log(report: dict):
 def card_step(client, report: dict):
     """Look up and store the cards the saved decks use; its own small request allowance."""
     cards_http = PoliteHTTP({}, 1000, 600)
+    updated_since = datetime.now(UTC) - timedelta(days=CARD_SYNC_DAYS)
     try:
-        report.update(sync_cards(cards_http, client))
+        report.update(sync_cards(cards_http, client, updated_since))
     except (BudgetReached, SourceUnavailable, ValueError) as error:
         log.warning("Card lookup stopped: %s. Run `sync-cards` to finish it.", error)
         report["cards_error"] = str(error)
