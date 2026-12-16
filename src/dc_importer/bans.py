@@ -1,6 +1,7 @@
 """Load the Duel Commander ban history from a reviewed CSV, and check it against Scryfall."""
 
 import csv
+from collections import Counter
 from datetime import date
 from pathlib import Path
 
@@ -117,4 +118,69 @@ def check_bans(http, client, on: date | None = None) -> dict:
                 "Bans: the ban file lists as banned but Scryfall does not: %s",
                 ", ".join(result["only_here"]),
             )
+    return result
+
+
+# One call over all history reads every deck and came within the API's statement timeout on
+# the live database (6 s warm, over 8 s cold, 2026-12-16); half a year takes about a second.
+CHECK_WINDOW_MONTHS = 6
+# The first window is open below this date: the data starts in January 2024.
+FIRST_CHECK_EDGE = date(2024, 7, 1)
+
+
+def _month_start(day: date, months: int = 0) -> date:
+    years, month = divmod(day.month - 1 + months, 12)
+    return date(day.year + years, month + 1, 1)
+
+
+def check_windows(
+    since: date | None, until: date | None, today: date
+) -> list[tuple[date | None, date | None]]:
+    """[since, until) in consecutive half-year pieces, open at either end when they are, with no
+    gap or overlap between pieces."""
+    stop = until or today
+    edges = []
+    edge = _month_start(since, CHECK_WINDOW_MONTHS) if since else FIRST_CHECK_EDGE
+    while edge < stop:
+        edges.append(edge)
+        edge = _month_start(edge, CHECK_WINDOW_MONTHS)
+    bounds = [since, *edges, until]
+    return list(zip(bounds, bounds[1:], strict=False))
+
+
+def check_banned_decks(
+    client, since: date | None = None, until: date | None = None, today: date | None = None
+) -> dict:
+    """Decks that used a card banned for its slot on their event date, from the read-only
+    `decks_with_banned_cards` RPC, asked half a year at a time. There should be none: each one
+    points to a bad source list or an event that played other rules."""
+    rows = []
+    for start, end in check_windows(since, until, today or date.today()):
+        part = rpc(
+            client,
+            "decks_with_banned_cards",
+            {
+                "p_since": start.isoformat() if start else None,
+                "p_until": end.isoformat() if end else None,
+            },
+        )
+        if not isinstance(part, list):
+            raise ValueError("Supabase returned an invalid decks_with_banned_cards response")
+        rows.extend(part)
+    decks = sorted({row["source_deck_id"] for row in rows})
+    result = {
+        "since": since.isoformat() if since else None,
+        "until": until.isoformat() if until else None,
+        "decks": len(decks),
+        "clean": not rows,
+        "rows": rows,
+    }
+    if rows:
+        # One line per card and slot; every deck, with its link, is in the result's rows.
+        counts = Counter((row["card_name"], row["slot"], row["ban_type"]) for row in rows)
+        log.warning("Bans: %d decks used a card banned for its slot:", len(decks))
+        for (card, slot, ban_type), n in counts.most_common():
+            log.warning("  %s as %s (%s): %d", card, slot, ban_type.replace("_", " "), n)
+    else:
+        log.info("Bans: no deck used a card banned for its slot on its event date")
     return result

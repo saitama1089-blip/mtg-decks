@@ -1,6 +1,6 @@
 """Command line: set up the database (`migrate`, `build-sql`), import decks (`scrape`), fill in
 their cards (`sync-cards`) and first release dates (`sync-release-dates`), and keep the ban
-history (`load-bans`, `check-bans`)."""
+history (`load-bans`, `check-bans`, `check-banned-decks`)."""
 
 import argparse
 import json
@@ -34,6 +34,12 @@ def parser() -> argparse.ArgumentParser:
         "check-bans",
         help="Compare today's banned cards with Scryfall's Duel Commander legality (read-only)",
     )
+    banned_decks = sub.add_parser(
+        "check-banned-decks",
+        help="List decks that used a card banned for its slot on their event date (read-only)",
+    )
+    banned_decks.add_argument("--since", help="First event date to check, YYYY-MM-DD")
+    banned_decks.add_argument("--until", help="Exclusive last event date, YYYY-MM-DD")
     sql = sub.add_parser("build-sql", help="Build the re-runnable SQL Editor setup")
     sql.add_argument("--output", type=Path, default=Path("supabase/bootstrap.sql"))
     scrape = sub.add_parser(
@@ -116,6 +122,16 @@ def run(args: argparse.Namespace) -> dict:
         with data_client() as client:
             # About one search per 20 names, two a second: room for a full backfill.
             return sync_release_dates(PoliteHTTP({}, 5000, 3600), client)
+    if args.command == "check-banned-decks":
+        from datetime import date
+
+        from .bans import check_banned_decks
+        from .client import data_client
+
+        since = date.fromisoformat(args.since) if args.since else None
+        until = date.fromisoformat(args.until) if args.until else None
+        with data_client() as client:
+            return check_banned_decks(client, since, until)
     if args.command in {"sync-cards", "load-bans", "check-bans"}:
         from .bans import check_bans, load_bans
         from .catalog import sync_cards
@@ -158,6 +174,8 @@ def main(argv: list[str] | None = None) -> int:
         return 1 if result["status"] == "error" else 0
     if args.command == "check-bans":
         return 0 if result["matches"] else 1
+    if args.command == "check-banned-decks":
+        return 0 if result["clean"] else 1
     if args.command == "load-bans":
         return 1 if result["failed"] else 0
     return 0

@@ -33,6 +33,7 @@ def test_decks_and_cards_contract(database, deck):
         "202612010001_commander_staples.sql",
         "202612010002_commander_sets.sql",
         "202612120001_card_eras.sql",
+        "202612150001_decks_with_banned_cards.sql",
     ]
     assert db.execute(
         "select tablename from pg_tables where schemaname='public' order by tablename"
@@ -627,4 +628,94 @@ def test_card_eras(database, deck):
         ):
             with pytest.raises(psycopg.Error), db.transaction():
                 db.execute(statement)
+        db.execute("reset role")
+
+
+def banned_decks(db, since=None, until=None):
+    return db.execute(
+        "select public.decks_with_banned_cards(%s::date, %s::date)", [since, until]
+    ).fetchone()[0]
+
+
+def test_decks_with_banned_cards(database, deck):
+    db = database
+    boss = "Bancheck Boss"
+
+    def built(deck_id, day, cards, **changes):
+        row = staples_deck(deck, deck_id, day, cards, commander=boss)
+        row.update(changes)
+        if changes.get("secondary_commander"):
+            row["cards"][-1]["qty"] -= 1  # The pair takes one more slot of the 100.
+        return row
+
+    rows = [
+        built(6001, "2023-06-10", ["Bancheck Outright"]),
+        built(6002, "2023-06-10", [], main_commander="Bancheck Commander"),
+        built(6003, "2023-06-10", ["Bancheck Commander"]),  # Fine in the 99.
+        built(6004, "2023-06-10", [], companion="Bancheck Companion"),
+        built(6005, "2023-06-10", ["Bancheck Companion"]),  # Fine in the main deck.
+        built(6006, "2023-06-10", ["Bancheck Unbanned"]),  # After its unban.
+        # During that ban, and before the other one began.
+        built(6007, "2023-01-15", ["Bancheck Unbanned", "Bancheck Outright"]),
+        built(6008, "2023-06-10", ["Bancheck Spelled"]),
+        built(6009, "2023-06-10", [], secondary_commander="Bancheck Commander"),
+        built(6010, "2023-06-10", [], companion="Bancheck Outright"),
+    ]
+    db.execute("set role service_role")
+    assert actions(db, rows) == ["inserted"] * len(rows)
+    bans = [
+        era_ban("Bancheck Outright", "2023-03-01"),
+        era_ban("Bancheck Commander", "2023-03-01", ban_type="banned_as_commander"),
+        era_ban("Bancheck Companion", "2023-03-01", ban_type="banned_as_companion"),
+        era_ban("Bancheck Unbanned", "2023-01-01", "2023-02-01"),
+        # Decks spell it without accents; `cards` holds that spelling.
+        era_ban("Bänchéck Spelled", "2023-03-01"),
+    ]
+    assert rpc(db, "upsert_bans", {"p_bans": bans})["inserted"] == len(bans)
+    spelled = {"name": "Bancheck Spelled", "back_name": None, "scryfall_url": None}
+    assert rpc(db, "upsert_cards", {"p_cards": [spelled]})["inserted"] == 1
+
+    def mine(result):
+        return [
+            (r["source_deck_id"], r["slot"], r["card_name"], r["ban_type"])
+            for r in result
+            if 6001 <= r["source_deck_id"] <= 6010
+        ]
+
+    found = rpc(db, "decks_with_banned_cards", {})
+    assert mine(found) == [
+        (6007, "main", "Bancheck Unbanned", "banned"),
+        (6001, "main", "Bancheck Outright", "banned"),
+        (6002, "commander", "Bancheck Commander", "banned_as_commander"),
+        (6004, "companion", "Bancheck Companion", "banned_as_companion"),
+        (6008, "main", "Bancheck Spelled", "banned"),
+        (6009, "commander", "Bancheck Commander", "banned_as_commander"),
+        (6010, "companion", "Bancheck Outright", "banned"),
+    ]
+    by_deck = {r["source_deck_id"]: r for r in found}
+    assert by_deck[6008]["ban_card_name"] == "Bänchéck Spelled"
+    assert "ban_card_name" not in by_deck[6001]
+    assert by_deck[6007]["unbanned_on"] == "2023-02-01"
+    assert "unbanned_on" not in by_deck[6001]
+    assert by_deck[6001]["source_url"] == "https://mtgtop8.com/event?e=9002&d=6001&f=EDH"
+    # [p_since, p_until): only the decks dated inside.
+    assert [r[0] for r in mine(banned_decks(db, "2023-06-01", "2023-07-01"))] == [
+        6001,
+        6002,
+        6004,
+        6008,
+        6009,
+        6010,
+    ]
+    assert mine(banned_decks(db, None, "2023-06-10")) == [
+        (6007, "main", "Bancheck Unbanned", "banned")
+    ]
+    with pytest.raises(psycopg.Error, match="p_until must be after p_since"), db.transaction():
+        banned_decks(db, "2023-06-10", "2023-06-10")
+    db.execute("reset role")
+
+    for role in ("anon", "authenticated"):
+        db.execute(f"set role {role}")
+        with pytest.raises(psycopg.Error), db.transaction():
+            banned_decks(db)
         db.execute("reset role")

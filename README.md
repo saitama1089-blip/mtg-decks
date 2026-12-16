@@ -275,23 +275,19 @@ cards with Scryfall's Duel Commander legality and exits with an error when they 
 usually means an update is missing from the file. `bans_on(p_date)` returns every ban in
 effect on a date.
 
-Decks that used a card banned (for that slot) on their event date; this should be empty, so
-any row points to a bad source list or an event that used other rules:
+Decks that used a card banned for its slot on their event date (should be none; each one points
+to a bad source list or an event that played other rules), from the read-only
+`decks_with_banned_cards` RPC:
 
-```sql
-select d.source_deck_id, d.event_date, used.name, b.ban_type
-from public.decks d
-cross join lateral (
-  select x->>'name' as name, 'main' as slot from jsonb_array_elements(d.cards) x
-  union all select d.main_commander, 'commander'
-  union all select d.secondary_commander, 'commander'
-  union all select d.companion, 'companion') used
-join public.bans b on b.card_name = used.name
- and b.banned_on <= d.event_date and (b.unbanned_on is null or d.event_date < b.unbanned_on)
- and (b.ban_type = 'banned'
-      or (b.ban_type = 'banned_as_commander' and used.slot = 'commander')
-      or (b.ban_type = 'banned_as_companion' and used.slot = 'companion'));
+```powershell
+.\.venv\Scripts\python.exe .\import_mtgtop8.py check-banned-decks
+.\.venv\Scripts\python.exe .\import_mtgtop8.py check-banned-decks --since 2026-11-01
 ```
+
+It prints each such deck with its mtgtop8 link and exits with an error when there is any.
+`banned` counts in any slot, `banned_as_commander` only as a commander, `banned_as_companion` only
+as the companion. Ban names match every spelling decks use for the card (see `cards`), ignoring
+case, accents and punctuation.
 
 From 2025-11-24 the file follows duelcommander.org, the list Magic Online and Scryfall use; the
 Duel Commander committee split in late 2025 and mtgdc.info published a different list from that
@@ -324,6 +320,7 @@ All reads and writes go through RPC functions; the importer never writes to a ta
 | `missing_cards()` | Every card name used by a deck or a ban that is not in `cards` yet. |
 | `upsert_bans(p_bans)` | Saves ban periods; returns each one's action. Overlapping periods of the same card and ban type are rejected. |
 | `bans_on(p_date)` | Every ban in effect on a date. |
+| `decks_with_banned_cards(p_since, p_until)` | Read-only. Every deck dated in `[p_since, p_until)` (both optional) that used a card banned for its slot on the event date: `source_deck_id`, `event_date`, `event_name`, `source_url`, `slot` (main, commander or companion), `card_name` (the deck's spelling), `ban_type`, `banned_on`, `unbanned_on` and, when the ban names the card differently, `ban_card_name`. Should return `[]`. |
 | `search_commanders(p_query, p_limit)` | Commander sets (one commander, or a partner pair) whose names contain `p_query`, ignoring case, accents and punctuation. At least 3 letters or digits are required. Results are ordered by deck count, at most `p_limit` (1-50, default 20). |
 | `commander_staples(p_commanders, p_min_share, p_since, p_until)` | Cards in at least `p_min_share` (default 0.80) of the decks whose commanders are exactly `p_commanders` (one name, or a pair in any order). An optional date window is `[p_since, p_until)`. Basic lands are left out. Returns the deck count, date range, and each card's deck count and share. |
 | `list_commander_sets()` | Every commander set (one commander, or a partner pair) with its key, display names, deck count and date range, most decks first. The database has no color data, so a client uses this to pick the sets of one color identity itself. |
