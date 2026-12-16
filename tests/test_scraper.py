@@ -123,6 +123,8 @@ class FakeDatabase:
 
     def rpc(self, function, arguments):
         self.calls.append((function, arguments))
+        if function == "bans_on":
+            return []
         if function == "missing_cards":
             used = set()
             for row in self.decks.values():
@@ -202,7 +204,7 @@ def test_decks_are_saved_first_then_their_missing_cards(runner):
     assert first["inserted"] == 4 and first["decks_found"] == 4
     order = [name for name, _ in database.calls]
     assert order == [
-        "missing_cards",
+        "bans_on",
         "upsert_decks",
         "missing_cards",
         "upsert_cards",
