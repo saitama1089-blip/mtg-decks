@@ -491,7 +491,11 @@ def scrape(
             try:
                 if client is not None:
                     log.info("Checking Supabase access...")
-                    rpc(client, "missing_cards", {})  # Read-only; fails fast without access.
+                    # Read-only and small (about 300 rows), so it fails fast without access.
+                    # Not missing_cards: it reads every deck and can pass the API's statement
+                    # timeout on a cold database, which stopped the 2026-12-15 run before it
+                    # crawled anything.
+                    rpc(client, "bans_on", {"p_date": date.today().isoformat()})
                 http.load_robots()
                 log.info(
                     "MTGTop8: robots.txt read; pages are fetched %.0f seconds apart",
