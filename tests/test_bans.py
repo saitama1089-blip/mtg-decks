@@ -3,7 +3,14 @@ from unittest.mock import Mock
 
 import pytest
 
-from dc_importer.bans import COLUMNS, check_bans, load_bans, read_bans
+from dc_importer.bans import (
+    COLUMNS,
+    check_banned_decks,
+    check_bans,
+    check_windows,
+    load_bans,
+    read_bans,
+)
 
 HEADER = ",".join(COLUMNS)
 GOOD = [
@@ -97,3 +104,46 @@ def test_check_compares_todays_bans_with_scryfall():
     assert not result["matches"]
     http.search.return_value = [{"name": "Fire // Ice"}, {"name": "Necrotic Ooze"}]
     assert check_bans(http, client, date(2026, 11, 20))["matches"]
+
+
+def test_banned_decks_check_reads_the_rpc_and_counts_decks():
+    client = Mock()
+    row = {
+        "source_deck_id": 7,
+        "event_date": "2025-03-01",
+        "source_url": "https://mtgtop8.com/event?e=1&d=7&f=EDH",
+        "slot": "main",
+        "card_name": "Necrotic Ooze",
+        "ban_type": "banned",
+        "banned_on": "2024-01-01",
+    }
+    client.rpc.side_effect = [[row, {**row, "card_name": "Fire"}], []]
+    result = check_banned_decks(client, date(2025, 3, 1), today=date(2025, 10, 2))
+    assert [call.args for call in client.rpc.call_args_list] == [
+        ("decks_with_banned_cards", {"p_since": "2025-03-01", "p_until": "2025-09-01"}),
+        ("decks_with_banned_cards", {"p_since": "2025-09-01", "p_until": None}),
+    ]
+    assert result["decks"] == 1 and not result["clean"] and len(result["rows"]) == 2
+    client.rpc.side_effect = None
+    client.rpc.return_value = []
+    assert check_banned_decks(client, today=date(2025, 1, 1))["clean"]
+    client.rpc.return_value = {"oops": 1}
+    with pytest.raises(ValueError, match="invalid"):
+        check_banned_decks(client, today=date(2025, 1, 1))
+
+
+def test_check_windows_cover_the_range_in_half_years():
+    today = date(2026, 12, 16)
+    assert check_windows(None, None, today) == [
+        (None, date(2024, 7, 1)),
+        (date(2024, 7, 1), date(2025, 1, 1)),
+        (date(2025, 1, 1), date(2025, 7, 1)),
+        (date(2025, 7, 1), date(2026, 1, 1)),
+        (date(2026, 1, 1), date(2026, 7, 1)),
+        (date(2026, 7, 1), None),
+    ]
+    assert check_windows(date(2026, 11, 1), None, today) == [(date(2026, 11, 1), None)]
+    assert check_windows(date(2025, 2, 10), date(2025, 9, 1), today) == [
+        (date(2025, 2, 10), date(2025, 8, 1)),
+        (date(2025, 8, 1), date(2025, 9, 1)),
+    ]
