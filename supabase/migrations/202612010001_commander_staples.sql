@@ -28,9 +28,14 @@ language sql immutable parallel safe set search_path = '' as $$
   end
 $$;
 
--- commander_staples: exact commander set, then the optional date window.
-create index if not exists decks_commander_group_date
-  on public.decks (public.commander_group_key(main_commander, secondary_commander), event_date);
+-- The staples functions: exact commander set, then the optional date window. The two name
+-- columns ride along so list_commander_sets reads only this index (an index-only scan), not
+-- every deck row.
+create index if not exists decks_commander_group_covering
+  on public.decks (public.commander_group_key(main_commander, secondary_commander), event_date)
+  include (main_commander, secondary_commander);
+-- The first version, without the names; the index above replaces it.
+drop index if exists public.decks_commander_group_date;
 -- search_commanders: "contains" search on either commander name.
 create index if not exists decks_main_commander_trgm
   on public.decks using gin (public.name_key(main_commander) extensions.gin_trgm_ops);

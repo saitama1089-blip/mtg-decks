@@ -150,7 +150,7 @@ begin
       select public.commander_group_key(d.main_commander, d.secondary_commander) as key,
              d.main_commander, d.secondary_commander, d.event_date, d.cards
       from public.decks d
-      -- Served by decks_commander_group_date.
+      -- Served by decks_commander_group_covering.
       where public.commander_group_key(d.main_commander, d.secondary_commander) = any(v_keys)
         and (p_since is null or d.event_date >= p_since)
         and (p_until is null or d.event_date < p_until)
@@ -368,7 +368,7 @@ begin
                  where public.name_key(x->>'name') = v_card)
              end as has_card
       from public.decks d
-      -- Served by decks_commander_group_date.
+      -- Served by decks_commander_group_covering.
       where public.commander_group_key(d.main_commander, d.secondary_commander) = any(v_keys)
     ),
     by_month as (

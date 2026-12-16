@@ -87,6 +87,8 @@ alter table public.decks drop constraint if exists decks_main_commander_fkey,
   drop constraint if exists decks_companion_fkey;
 create index if not exists decks_event_date on public.decks (event_date);
 create index if not exists decks_main_commander on public.decks (main_commander);
+-- missing_cards(p_updated_since): the decks an import has just saved or changed.
+create index if not exists decks_last_updated on public.decks (last_updated);
 drop function if exists public.list_cards();
 
 -- One row per ban period. A card banned, unbanned, and banned again has two rows; moving
@@ -112,20 +114,47 @@ create table if not exists public.bans (
 comment on table public.bans is 'mtg-decks:duel-commander:simple-v2';
 create index if not exists bans_card_name on public.bans (card_name);
 
--- Card names used by any deck or ban that are not in public.cards yet: the importer looks
--- these up on Scryfall after saving decks (banned cards often never appear in a deck).
-create or replace function public.missing_cards() returns jsonb
-language sql stable set search_path = '' as $$
-  select coalesce(jsonb_agg(name order by name), '[]'::jsonb)
-  from (
-    select x->>'name' as name from public.decks d, jsonb_array_elements(d.cards) x
-    union select main_commander from public.decks
-    union select secondary_commander from public.decks
-    union select companion from public.decks
-    union select card_name from public.bans
-  ) used
-  where name is not null and not exists (select 1 from public.cards c where c.name = used.name);
-$$;
+-- Card names used by decks or bans that are not in public.cards yet: the importer looks these
+-- up on Scryfall after saving decks (banned cards often never appear in a deck). With
+-- p_updated_since, only decks saved or changed since then are read, through
+-- decks_last_updated; without it, every deck, which can pass the API's statement timeout on a
+-- cold database (it stopped the 2026-12-15 import). Bans are always read: a few hundred rows.
+-- The first version took no argument; drop it once, or a call without one would be ambiguous.
+drop function if exists public.missing_cards();
+create or replace function public.missing_cards(p_updated_since timestamptz default null)
+returns jsonb
+language plpgsql stable set search_path = '' as $$
+begin
+  -- Two statements, not one with "p_updated_since is null or ...": each keeps its own plan,
+  -- so a cached plan for every deck is never reused for the recent ones.
+  if p_updated_since is null then
+    return (
+      select coalesce(jsonb_agg(name order by name), '[]'::jsonb)
+      from (
+        select x->>'name' as name from public.decks d, jsonb_array_elements(d.cards) x
+        union select main_commander from public.decks
+        union select secondary_commander from public.decks
+        union select companion from public.decks
+        union select card_name from public.bans
+      ) used
+      where name is not null
+        and not exists (select 1 from public.cards c where c.name = used.name));
+  end if;
+  return (
+    select coalesce(jsonb_agg(name order by name), '[]'::jsonb)
+    from (
+      select n.name
+      from public.decks d,
+           lateral (select x->>'name' as name from jsonb_array_elements(d.cards) x
+                    union all select d.main_commander
+                    union all select d.secondary_commander
+                    union all select d.companion) n
+      where d.last_updated >= p_updated_since
+      union select card_name from public.bans
+    ) used
+    where name is not null
+      and not exists (select 1 from public.cards c where c.name = used.name));
+end $$;
 
 -- Insert a ban period, update it when anything changed (typically a new unbanned_on), or leave
 -- it alone. Periods of the same card and ban type may not overlap. Each row is checked on its
@@ -360,7 +389,7 @@ alter table public.cards enable row level security;
 alter table public.decks enable row level security;
 alter table public.bans enable row level security;
 revoke all on public.cards, public.decks, public.bans from public;
-revoke execute on function public.missing_cards(), public.upsert_cards(jsonb),
+revoke execute on function public.missing_cards(timestamptz), public.upsert_cards(jsonb),
   public.upsert_deck(jsonb), public.upsert_decks(jsonb), public.upsert_bans(jsonb),
   public.bans_on(date) from public;
 do $$
@@ -369,14 +398,14 @@ begin
   foreach r in array array['anon','authenticated'] loop
     if exists (select from pg_roles where rolname = r) then
       execute format('revoke all on public.cards, public.decks, public.bans from %I', r);
-      execute format('revoke execute on function public.missing_cards(), public.upsert_cards(jsonb),
-        public.upsert_deck(jsonb), public.upsert_decks(jsonb), public.upsert_bans(jsonb),
-        public.bans_on(date) from %I', r);
+      execute format('revoke execute on function public.missing_cards(timestamptz),
+        public.upsert_cards(jsonb), public.upsert_deck(jsonb), public.upsert_decks(jsonb),
+        public.upsert_bans(jsonb), public.bans_on(date) from %I', r);
     end if;
   end loop;
   if exists (select from pg_roles where rolname = 'service_role') then
     grant select, insert, update on public.cards, public.decks, public.bans to service_role;
-    grant execute on function public.missing_cards(), public.upsert_cards(jsonb),
+    grant execute on function public.missing_cards(timestamptz), public.upsert_cards(jsonb),
       public.upsert_deck(jsonb), public.upsert_decks(jsonb), public.upsert_bans(jsonb),
       public.bans_on(date) to service_role;
   end if;
