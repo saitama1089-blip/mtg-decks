@@ -348,6 +348,36 @@ def test_staples_for_commander_sets(database, deck):
     counts = [s["decks"] for s in listed]
     assert counts == sorted(counts, reverse=True)
 
+    # A date window [since, until) counts only its decks; sets with none are left out.
+    def windowed(since=None, until=None):
+        found = db.execute(
+            "select public.list_commander_sets(%s::date, %s::date)", [since, until]
+        ).fetchone()[0]
+        return {s["key"]: s for s in found if s["key"] in ("setalpha", "setbeta|setgamma")}
+
+    assert windowed() == mine
+    since_march = windowed("2026-03-05")
+    assert (since_march["setalpha"]["decks"], since_march["setbeta|setgamma"]["decks"]) == (2, 2)
+    assert (since_march["setalpha"]["first_date"], since_march["setalpha"]["last_date"]) == (
+        "2026-03-05",
+        "2026-04-05",
+    )
+    # The end is exclusive: the 2026-05-05 deck is out, so only Set Alpha is left.
+    spring = windowed("2026-02-01", "2026-05-05")
+    assert list(spring) == ["setalpha"]
+    assert spring["setalpha"]["decks"] == 3
+    assert windowed(until="2026-01-05") == {}
+    assert windowed("2026-06-06") == {}
+    # Most decks first holds inside a window too: the pair (2) now passes Set Alpha (1).
+    late = db.execute("select public.list_commander_sets('2026-04-01')").fetchone()[0]
+    late = [s["key"] for s in late if s["key"] in ("setalpha", "setbeta|setgamma")]
+    assert late == ["setbeta|setgamma", "setalpha"]
+    # Called by name, as PostgREST does.
+    named = db.execute(
+        "select public.list_commander_sets(p_until => '2026-03-01'::date)"
+    ).fetchone()[0]
+    assert {s["key"]: s["decks"] for s in named if s["key"] == "setalpha"} == {"setalpha": 2}
+
     # Pooled by deck across both sets: 6 decks.
     pooled = set_staples(db, ["setalpha", "setbeta|setgamma"])
     assert (pooled["decks"], pooled["first_date"], pooled["last_date"]) == (
@@ -379,6 +409,7 @@ def test_staples_for_commander_sets(database, deck):
             "select public.staples_for_sets(array['setalpha'], 0.8, '2026-02-01', '2026-01-01')",
             None,
         ),
+        ("select public.list_commander_sets('2026-02-01', '2026-02-01')", None),
     ):
         with pytest.raises(psycopg.Error), db.transaction():
             db.execute(statement, params)
@@ -388,16 +419,26 @@ def test_staples_for_commander_sets(database, deck):
         "public.commander_group_key(d.main_commander, d.secondary_commander) = any(array['a','b'])"
     )
     assert uses_index(db, many, "decks_commander_group_covering")
-    # list_commander_sets needs no deck row: everything it reads is in the covering index.
+    # Without a window, list_commander_sets needs no deck row: everything it reads is in the
+    # covering index. A narrow window may instead read decks_event_date's range. Its query is
+    # the body's `return (...)`.
     body = db.execute(
-        "select prosrc from pg_proc where oid = 'public.list_commander_sets()'::regprocedure"
-    )
+        "select prosrc from pg_proc"
+        " where oid = 'public.list_commander_sets(date, date)'::regprocedure"
+    ).fetchone()[0]
+    query = body[body.index("return (") + len("return (") : body.rindex(");")]
+
+    def sets_plan(since, until):
+        sql = query.replace("p_since", f"{since}::date").replace("p_until", f"{until}::date")
+        return "\n".join(row[0] for row in db.execute(f"explain {sql}").fetchall())
+
     db.execute("set enable_seqscan = off")
     try:
-        plan = "\n".join(row[0] for row in db.execute(f"explain {body.fetchone()[0]}").fetchall())
+        assert "Index Only Scan using decks_commander_group_covering" in sets_plan("null", "null")
+        window = sets_plan("'2026-03-01'", "'2026-05-01'")
+        assert "decks_commander_group_covering" in window or "decks_event_date" in window
     finally:
         db.execute("reset enable_seqscan")
-    assert "Index Only Scan using decks_commander_group_covering" in plan
     # The importer's missing_cards(p_updated_since) reads only the recent decks.
     assert uses_index(db, "d.last_updated >= now() - interval '7 days'", "decks_last_updated")
 
